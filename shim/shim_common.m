@@ -382,8 +382,36 @@ static void hook_responder(void) {
     m = class_getInstanceMethod(r, @selector(forwardInvocation:));
     class_replaceMethod(r, @selector(forwardInvocation:), (IMP)responder_forward, method_getTypeEncoding(m));
 }
-static void responder_image_added(const struct mach_header *mh, intptr_t slide) { hook_responder(); }
+// iOS has a private NSColor class without AppKit's constructors; Studio builds colors with them and
+// only uses the result as a color object (CGColor). Answer with a UIColor.
+#include <objc/message.h>
+static id ui_rgba(double r, double g, double b, double a) {
+    return ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(
+        objc_getClass("UIColor"), sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, a);
+}
+static id nscolor_rgba(id self, SEL _cmd, double r, double g, double b, double a) { return ui_rgba(r, g, b, a); }
+static id nscolor_white(id self, SEL _cmd, double w, double a) { return ui_rgba(w, w, w, a); }
+static void hook_nscolor(void) {
+    Class c = objc_getClass("NSColor");
+    if (!c) c = objc_allocateClassPair(objc_getClass("NSObject"), "NSColor", 0), objc_registerClassPair(c);
+    Class meta = object_getClass((id)c);
+    const char *rgba[] = {"colorWithSRGBRed:green:blue:alpha:", "colorWithCalibratedRed:green:blue:alpha:",
+                          "colorWithDeviceRed:green:blue:alpha:", "colorWithRed:green:blue:alpha:",
+                          "colorWithDisplayP3Red:green:blue:alpha:"};
+    for (size_t i = 0; i < sizeof rgba / sizeof *rgba; i++)
+        class_addMethod(meta, sel_registerName(rgba[i]), (IMP)nscolor_rgba, "@@:dddd");
+    const char *white[] = {"colorWithCalibratedWhite:alpha:", "colorWithDeviceWhite:alpha:",
+                           "colorWithGenericGamma22White:alpha:", "colorWithWhite:alpha:"};
+    for (size_t i = 0; i < sizeof white / sizeof *white; i++)
+        class_addMethod(meta, sel_registerName(white[i]), (IMP)nscolor_white, "@@:dd");
+}
+static void responder_image_added(const struct mach_header *mh, intptr_t slide) {
+    bool was = g_responder_hooked;
+    hook_responder();
+    if (!was && g_responder_hooked) hook_nscolor();
+}
 __attribute__((constructor)) static void rbxport_hook_responder(void) {
     hook_responder();
-    if (!g_responder_hooked) _dyld_register_func_for_add_image(responder_image_added);
+    if (g_responder_hooked) hook_nscolor();
+    else _dyld_register_func_for_add_image(responder_image_added);
 }
