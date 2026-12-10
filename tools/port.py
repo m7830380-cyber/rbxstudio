@@ -946,6 +946,29 @@ def patch_dxt_cap(p: Path) -> dict:
     return {"const_store": hex(text[2] + bo - t0), "probe_store": hex(text[2] + fo - t0)}
 
 
+def patch_gpu_frame_max(p: Path) -> dict:
+    """The Metal command-buffer completion block stores its frame number into the device's
+    'completed frame' counter with a plain stlr. When completions arrive out of order (seen in the
+    simulator), the counter goes backwards and the main thread waits forever for a frame that
+    already finished. Make the store an atomic unsigned max (stumaxl x20, [x8])."""
+    d = bytearray(p.read_bytes())
+    text = next(s for s in macho_sections(d) if s[:2] == ("__TEXT", "__text"))
+    t0, t1 = text[4], text[4] + text[3]
+    # add x8, x19, #0x240 ; stlr x20, [x8] ; add x0, x19, #0x258
+    pat = struct.pack("<3I", 0x91090268, 0xC89FFD14, 0x91096260)
+    hits, i = [], d.find(pat, t0, t1)
+    while i >= 0:
+        if i % 4 == 0:
+            hits.append(i)
+        i = d.find(pat, i + 1, t1)
+    if len(hits) != 1:
+        return {"error": f"{len(hits)} completion-store sites"}
+    fo = hits[0] + 4
+    struct.pack_into("<I", d, fo, 0xF874611F)                      # stumaxl x20, [x8]
+    p.write_bytes(bytes(d))
+    return {"site": hex(text[2] + fo - t0)}
+
+
 def prl_libs(prl: Path, qt: Path) -> list[str]:
     if not prl.exists():
         return []
@@ -1123,6 +1146,7 @@ def cmd_uikit(a):
     text_vm = next(s[2] - s[4] for s in macho_sections(core.read_bytes()) if s[:2] == ("__TEXT", "__text"))
     info["crash_reporter"] = patch_crash_reporter(core, text_vm)
     info["dxt_cap"] = patch_dxt_cap(core)
+    info["gpu_frame_max"] = patch_gpu_frame_max(core)
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).

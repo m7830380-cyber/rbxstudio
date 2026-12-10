@@ -314,6 +314,10 @@ static int shim_open(const char *p, int flags, ...) {
     int mode = 0;
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
     char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    // MemoryProfilingStorage opens its mapped file with O_TRUNC from two instances; the second
+    // truncation can cut the file out from under the first one's mapping (SIGBUS). It ftruncates
+    // to the size it needs right after, so dropping O_TRUNC is safe.
+    if ((flags & O_TRUNC) && p && strstr(p, "memProfStorage")) flags &= ~O_TRUNC;
     int r = open(q, flags, mode);
     if (watched_path(p) || q != p || (flags & O_TRUNC)) shim_log("open %s flags %#x -> %d", q, flags, r);
     return r;
@@ -715,14 +719,14 @@ static IMP g_cb_commit, g_cb_addcompleted;
 static _Atomic long g_commits, g_completions;
 static void shim_cb_commit(id self, SEL _cmd) {
     long n = ++g_commits;
-    if (n <= 5 || n % 300 == 0) shim_log("cb commit #%ld (completed %ld)", n, (long)g_completions);
+    if (n <= 5 || n % 300 == 0 || (n > 320 && n < 380)) shim_log("cb commit #%ld (completed %ld)", n, (long)g_completions);
     ((void (*)(id, SEL))g_cb_commit)(self, _cmd);
 }
 static void shim_cb_addcompleted(id self, SEL _cmd, void (^handler)(id)) {
     void (^wrapped)(id) = ^(id cb) {
         long n = ++g_completions;
         long st = ((long (*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
-        if (n <= 5 || n % 300 == 0 || st == 5) {
+        if (n <= 5 || n % 300 == 0 || st == 5 || (n > 320 && n < 380)) {
             id e = ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("error"));
             shim_log("cb completed #%ld status %ld %s", n, st, e ? [[e description] UTF8String] : "");
         }
