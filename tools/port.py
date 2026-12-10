@@ -358,7 +358,10 @@ def ios_info_plist(mac: dict) -> dict:
             "CFBundleShortVersionString", "CFBundleVersion", "CFBundleURLTypes", "NSAppTransportSecurity",
             "NSCameraUsageDescription", "NSMicrophoneUsageDescription", "CFBundleDocumentTypes",
             "UTExportedTypeDeclarations"}
-    p = {k: v for k, v in mac.items() if k in keep}
+    # Rbx* keys are read by Studio itself: RbxBaseUrl is the fallback for its BaseUrl when there is no
+    # RobloxStudioInstaller.app next to the executable (we drop it); without it every URL is "https:".
+    p = {k: v for k, v in mac.items() if k in keep or k.startswith("Rbx")}
+    p.setdefault("RbxBaseUrl", "https://www.roblox.com/")
     p.update({
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleDisplayName": "Studio",
