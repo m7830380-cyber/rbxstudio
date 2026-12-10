@@ -249,7 +249,7 @@ SHIM_INTERPOSE(shim_CFBundleCopyExecutableURL, CFBundleCopyExecutableURL)
 
 // Log lookups of Studio's settings files so a missing one shows the path it was looked for at.
 #include <sys/stat.h>
-static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem")); }
+static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem") || strstr(p, ".xml")); }
 static int shim_stat(const char *p, struct stat *st) {
     int r = stat(p, st);
     if (watched_path(p)) shim_log("stat %s -> %d", p, r);
@@ -268,6 +268,16 @@ static int shim_access(const char *p, int mode) {
     return r;
 }
 SHIM_INTERPOSE(shim_access, access)
+#include <fcntl.h>
+#include <stdarg.h>
+static int shim_open(const char *p, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
+    int r = open(p, flags, mode);
+    if (watched_path(p)) shim_log("open %s -> %d", p, r);
+    return r;
+}
+SHIM_INTERPOSE(shim_open, open)
 
 static IMP g_orig_resource_path;
 static id bundle_resource_path(id self, SEL _cmd) {
