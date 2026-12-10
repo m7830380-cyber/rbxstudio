@@ -114,7 +114,7 @@ def main():
         for k in ("runtime", "device", "alive_after_s", "exit_note", "crashes"):
             if k in res:
                 md.append(f"- {k}: `{res[k]}`")
-        for name in ("port.log", "stderr.txt"):
+        for name in ("disasm.txt", "port.log", "stderr.txt"):
             p = out / name
             if p.exists():
                 md += ["", f"<details><summary>{name} (tail)</summary>", "", "```",
@@ -197,7 +197,40 @@ def main():
             f.write_text(f.read_text(errors="replace")[-3_000_000:])
     sh(["xcrun", "simctl", "shutdown", udid])
     sh(["xcrun", "simctl", "delete", udid])
+    try:
+        disasm_crash(work / "sim" / APP, out)
+    except Exception as e:  # never fail the test over the post-mortem
+        res["disasm_error"] = repr(e)
     finish()
+
+
+def disasm_crash(app: Path, out: Path):
+    """Disassemble around each address in the crash output that falls in one of the app's images."""
+    import re
+    log = (out / "port.log").read_text(errors="replace") if (out / "port.log").exists() else ""
+    seen, want = set(), []
+    for m in re.finditer(r"(?:(\w+)=0x[0-9a-f]+ )?(\S+)\+0x([0-9a-f]+)", log):
+        want.append((m.group(1) or "", m.group(2), int(m.group(3), 16)))
+    for m in re.finditer(r"\d+\s+(\S+)\s+0x[0-9a-f]+ \S+ \+ (\d+)", log):
+        want.append(("bt", m.group(1), int(m.group(2))))
+    images = {f.name: f for f in app.rglob("*") if f.is_file() and not f.is_symlink()}
+    lines = []
+    for tag, img, off in want:
+        if (img, off) in seen or img not in images or len(seen) > 40:
+            continue
+        seen.add((img, off))
+        f = images[img]
+        lc = sh(["otool", "-l", f]).stdout
+        m = re.search(r"segname __TEXT\s+vmaddr 0x([0-9a-f]+)", lc)
+        base = int(m.group(1), 16) if m else 0
+        va = base + off
+        lines.append(f"### {tag} {img}+0x{off:x} (vm 0x{va:x})")
+        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn", f"--start-address=0x{va - 0x80:x}",
+                f"--stop-address=0x{va + 0x20:x}", f])
+        body = [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+        lines += [("=> " if l.strip().startswith(f"{va:x}:") else "   ") + l for l in body] or [r.stderr[-500:]]
+        lines.append("")
+    (out / "disasm.txt").write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

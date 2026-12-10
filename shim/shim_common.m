@@ -34,13 +34,43 @@ BOOL shim_resolve(Class cls, SEL sel, BOOL meta) {
     return YES;
 }
 
-static void crash_handler(int sig) {
+#include <dlfcn.h>
+#include <sys/ucontext.h>
+#include <mach-o/dyld.h>
+
+static void crash_addr(const char *tag, uintptr_t a) {
+    char buf[512]; Dl_info di; int n;
+    if (a && dladdr((void *)a, &di) && di.dli_fname) {
+        const char *b = strrchr(di.dli_fname, '/'); b = b ? b + 1 : di.dli_fname;
+        n = snprintf(buf, sizeof buf, "%s=0x%lx %s+0x%lx %s\n", tag, (unsigned long)a, b,
+                     (unsigned long)(a - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "");
+    } else n = snprintf(buf, sizeof buf, "%s=0x%lx\n", tag, (unsigned long)a);
+    if (g_logfd >= 0) write(g_logfd, buf, n);
+    if (g_logfd != STDERR_FILENO) write(STDERR_FILENO, buf, n);
+}
+
+static void crash_handler(int sig, siginfo_t *si, void *uc_) {
     char hdr[64];
-    int n = snprintf(hdr, sizeof hdr, "\n=== fatal signal %d ===\n", sig);
+    int n = snprintf(hdr, sizeof hdr, "\n=== fatal signal %d code %d ===\n", sig, si ? si->si_code : 0);
+    if (g_logfd >= 0) write(g_logfd, hdr, n);
+    if (g_logfd != STDERR_FILENO) write(STDERR_FILENO, hdr, n);
+    if (si) crash_addr("fault", (uintptr_t)si->si_addr);
+#if defined(__arm64__)
+    ucontext_t *uc = uc_;
+    if (uc && uc->uc_mcontext) {
+        _STRUCT_ARM_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
+        crash_addr("pc", (uintptr_t)__darwin_arm_thread_state64_get_pc(*ts));
+        crash_addr("lr", (uintptr_t)__darwin_arm_thread_state64_get_lr(*ts));
+        crash_addr("sp", (uintptr_t)__darwin_arm_thread_state64_get_sp(*ts));
+        char tag[8];
+        for (int i = 0; i < 29; i++) { snprintf(tag, sizeof tag, "x%d", i); crash_addr(tag, ts->__x[i]); }
+        crash_addr("fp", (uintptr_t)__darwin_arm_thread_state64_get_fp(*ts));
+    }
+#endif
     void *frames[128];
     int count = backtrace(frames, 128);
-    if (g_logfd >= 0) { write(g_logfd, hdr, n); backtrace_symbols_fd(frames, count, g_logfd); }
-    write(STDERR_FILENO, hdr, n); backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    if (g_logfd >= 0) backtrace_symbols_fd(frames, count, g_logfd);
+    if (g_logfd != STDERR_FILENO) backtrace_symbols_fd(frames, count, STDERR_FILENO);
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -89,6 +119,11 @@ __attribute__((constructor)) static void rbxport_boot(void) {
     load_env_file("/var/mobile/Documents/rbxport.env");
 
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGTRAP, SIGFPE };
-    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) signal(sigs[i], crash_handler);
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    static char altstack[65536];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, NULL);
     NSSetUncaughtExceptionHandler(exception_handler);
 }
