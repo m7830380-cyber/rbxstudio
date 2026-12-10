@@ -37,8 +37,13 @@ done
 cd build
 ../src/configure -prefix "$PREFIX" -xplatform macx-ios-clang -sdk iphoneos \
   -release -static -opensource -confirm-license -nomake examples -nomake tests \
-  -no-openssl -qt-pcre -qt-libpng -qt-libjpeg ${EXTRA[@]+"${EXTRA[@]}"} "$@" 2>&1 | tee configure.out
-make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1 || { tail -150 make.log; exit 1; }
+  -no-openssl -qt-pcre -no-libpng -no-libjpeg ${EXTRA[@]+"${EXTRA[@]}"} "$@" 2>&1 | tee configure.out
+# Only libqios is used (Studio's own QtGui does image decoding), so libpng/libjpeg are left out; libpng
+# 1.6.37 does not build against current SDKs anyway (<fp.h>). -k gathers every error in one run.
+if ! make -k -j"$(sysctl -n hw.ncpu)" > make.log 2>&1; then
+  grep -nE "error:|\*\*\*" make.log | head -80
+  exit 1
+fi
 make install > install.log 2>&1 || { tail -80 install.log; exit 1; }
 cp configure.out "$PREFIX/configure.out"
 [ -f config.summary ] && cp config.summary "$PREFIX/"
