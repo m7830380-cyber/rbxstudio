@@ -205,7 +205,17 @@ __attribute__((constructor)) static void rbxport_hook_alert(void) {
 // directory would make iOS treat the app as an old-style bundle and miss its Info.plist.)
 #include <libgen.h>
 #include <limits.h>
+// Only Studio's own code (RobloxStudioCore) sees the moved path: CoreFoundation derives the main
+// bundle from it too, and that must stay <app>.
+#include <dlfcn.h>
+static bool caller_is_studio(const void *ra) {
+    Dl_info di;
+    if (!dladdr(ra, &di) || !di.dli_fname) return false;
+    size_t l = strlen(di.dli_fname);
+    return l >= 17 && strcmp(di.dli_fname + l - 17, "/RobloxStudioCore") == 0;
+}
 static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
+    if (!caller_is_studio(__builtin_return_address(0))) return _NSGetExecutablePath(buf, bufsize);
     char real[PATH_MAX]; uint32_t n = sizeof real;
     if (_NSGetExecutablePath(real, &n) != 0) return -1;
     char d[PATH_MAX], b[PATH_MAX];
