@@ -208,12 +208,13 @@ __attribute__((constructor)) static void rbxport_hook_alert(void) {
 // Only Studio's own code (RobloxStudioCore) sees the moved path: CoreFoundation derives the main
 // bundle from it too, and that must stay <app>.
 #include <dlfcn.h>
-static bool caller_is_studio(const void *ra) {
+static bool image_ends(const void *ra, const char *suffix) {
     Dl_info di;
     if (!dladdr(ra, &di) || !di.dli_fname) return false;
-    size_t l = strlen(di.dli_fname);
-    return l >= 17 && strcmp(di.dli_fname + l - 17, "/RobloxStudioCore") == 0;
+    size_t l = strlen(di.dli_fname), k = strlen(suffix);
+    return l >= k && strcmp(di.dli_fname + l - k, suffix) == 0;
 }
+static bool caller_is_studio(const void *ra) { return image_ends(ra, "/RobloxStudioCore"); }
 static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
     if (!caller_is_studio(__builtin_return_address(0))) return _NSGetExecutablePath(buf, bufsize);
     char real[PATH_MAX]; uint32_t n = sizeof real;
@@ -228,9 +229,26 @@ static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
 }
 SHIM_INTERPOSE(shim_NSGetExecutablePath, _NSGetExecutablePath)
 
+// QCoreApplication::applicationFilePath() on Darwin is CFBundleCopyExecutableURL(main bundle), and
+// Studio builds paths such as applicationDirPath()/../Resources/ssl/cacert.pem from it. Answer
+// QtCore and Studio with the same <app>/Studio/bin/<name> as _NSGetExecutablePath.
+static CFURLRef shim_CFBundleCopyExecutableURL(CFBundleRef b) {
+    CFURLRef u = CFBundleCopyExecutableURL(b);
+    const void *ra = __builtin_return_address(0);
+    if (!u || b != CFBundleGetMainBundle() || !(caller_is_studio(ra) || image_ends(ra, "/QtCore"))) return u;
+    CFURLRef dir = CFURLCreateCopyDeletingLastPathComponent(NULL, u);
+    CFStringRef name = CFURLCopyLastPathComponent(u);
+    CFURLRef studio = CFURLCreateCopyAppendingPathComponent(NULL, dir, CFSTR("Studio"), true);
+    CFURLRef bin = CFURLCreateCopyAppendingPathComponent(NULL, studio, CFSTR("bin"), true);
+    CFURLRef out = CFURLCreateCopyAppendingPathComponent(NULL, bin, name, false);
+    CFRelease(dir); CFRelease(name); CFRelease(studio); CFRelease(bin); CFRelease(u);
+    return out;
+}
+SHIM_INTERPOSE(shim_CFBundleCopyExecutableURL, CFBundleCopyExecutableURL)
+
 // Log lookups of Studio's settings files so a missing one shows the path it was looked for at.
 #include <sys/stat.h>
-static bool watched_path(const char *p) { return p && strstr(p, "AppSettings"); }
+static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem")); }
 static int shim_stat(const char *p, struct stat *st) {
     int r = stat(p, st);
     if (watched_path(p)) shim_log("stat %s -> %d", p, r);
