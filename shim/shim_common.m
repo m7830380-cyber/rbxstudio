@@ -693,6 +693,27 @@ static id shim_tex_view5(id self, SEL _cmd, NSUInteger pf, NSUInteger tt, NSRang
     if (!g_dev_has_bc && is_bc_format(pf)) { shim_log("newTextureViewWithPixelFormat:...: BC -> nil"); return nil; }
     return ((id (*)(id, SEL, NSUInteger, NSUInteger, NSRange, NSRange))g_tex_view5)(self, _cmd, pf, tt, l, s);
 }
+// iOS Metal asserts in -[MTLTextureDescriptor setPixelFormat:] for BC formats. Keep a valid
+// placeholder in the descriptor and remember the real format, so the getter still reports BC
+// and the hooks above can return nil the way macOS does.
+static IMP g_desc_setpf, g_desc_getpf;
+static char g_desc_bc_key;
+static void shim_desc_setpf(id self, SEL _cmd, NSUInteger pf) {
+    if (!g_dev_has_bc && is_bc_format(pf)) {
+        static int logged;
+        if (logged++ < 3) shim_log("texture descriptor: BC pixelFormat %lu kept aside", (unsigned long)pf);
+        objc_setAssociatedObject(self, &g_desc_bc_key, @(pf), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ((void (*)(id, SEL, NSUInteger))g_desc_setpf)(self, _cmd, 70);
+        return;
+    }
+    objc_setAssociatedObject(self, &g_desc_bc_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((void (*)(id, SEL, NSUInteger))g_desc_setpf)(self, _cmd, pf);
+}
+static NSUInteger shim_desc_getpf(id self, SEL _cmd) {
+    NSNumber *bc = objc_getAssociatedObject(self, &g_desc_bc_key);
+    if (bc) return bc.unsignedIntegerValue;
+    return ((NSUInteger (*)(id, SEL))g_desc_getpf)(self, _cmd);
+}
 static id shim_newheap(id self, SEL _cmd, id desc) {
     SEL gsm = sel_registerName("storageMode");
     if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, gsm) == 1)
@@ -890,6 +911,13 @@ static void patch_device(id dev) {
             CFRelease(buf);
         }
         if (!g_dev_has_bc) {
+            id dd = [[NSClassFromString(@"MTLTextureDescriptor") alloc] init];
+            if (dd) {
+                Class dc = object_getClass(dd);
+                g_desc_setpf = swizzle_dev(dc, "setPixelFormat:", (IMP)shim_desc_setpf);
+                g_desc_getpf = swizzle_dev(dc, "pixelFormat", (IMP)shim_desc_getpf);
+                shim_log("texture descriptor %s: BC formats kept aside", class_getName(dc));
+            }
             g_heap_sizealign = swizzle_dev(cls, "heapTextureSizeAndAlignWithDescriptor:", (IMP)shim_heap_sizealign);
             id hd = [[NSClassFromString(@"MTLHeapDescriptor") alloc] init];
             ((void (*)(id, SEL, NSUInteger))objc_msgSend)(hd, sel_registerName("setSize:"), 1u << 16);
