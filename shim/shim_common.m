@@ -415,3 +415,99 @@ __attribute__((constructor)) static void rbxport_hook_responder(void) {
     if (g_responder_hooked) hook_nscolor();
     else _dyld_register_func_for_add_image(responder_image_added);
 }
+
+// ---- layer-backed NSView emulation for Studio's render view ----
+// Studio does view.wantsLayer = YES; view.layer = [CAMetalLayer layer]; then checks
+// [view.layer isKindOfClass:CAMetalLayer] and renders into it. A UIView's layer is fixed, so the
+// given layer becomes a sublayer that tracks the view's bounds, and the view's class is switched to
+// a subclass whose -layer answers that sublayer to callers in RobloxStudioCore only (UIKit keeps
+// seeing the real layer).
+#include <objc/runtime.h>
+#include <mach-o/getsect.h>
+static uintptr_t g_core_lo, g_core_hi;
+static bool from_core(const void *ra) {
+    if (!g_core_hi) {
+        for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            size_t l = nm ? strlen(nm) : 0;
+            if (l < 17 || strcmp(nm + l - 17, "/RobloxStudioCore") != 0) continue;
+            const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            unsigned long size = 0;
+            uint8_t *text = getsegmentdata(mh, "__TEXT", &size);
+            if (text) { g_core_lo = (uintptr_t)text; g_core_hi = (uintptr_t)text + size; }
+            break;
+        }
+        if (!g_core_hi) return false;
+    }
+    return (uintptr_t)ra >= g_core_lo && (uintptr_t)ra < g_core_hi;
+}
+static const char kHostedLayer = 0;
+static id hosted_layer(id self, SEL _cmd) {
+    id hosted = objc_getAssociatedObject(self, &kHostedLayer);
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    if (hosted && from_core(__builtin_return_address(0))) return hosted;
+    return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+static void hosted_layout(id self, SEL _cmd) {
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    id hosted = objc_getAssociatedObject(self, &kHostedLayer);
+    if (hosted) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+        ((void (*)(id, SEL, CGRect))objc_msgSend)(hosted, sel_registerName("setFrame:"), b);
+    }
+}
+static void view_set_layer(id self, SEL _cmd, id layer) {
+    Class cls = object_getClass(self);
+    if (!layer) return;
+    id real = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
+    if (layer == real) return;
+    shim_log("setLayer: %s on %s (hosted as sublayer)", object_getClassName(layer), class_getName(cls));
+    objc_setAssociatedObject(self, &kHostedLayer, layer, OBJC_ASSOCIATION_RETAIN);
+    ((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addSublayer:"), layer);
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), b);
+    if (strncmp(class_getName(cls), "RbxHosting_", 11) == 0) return;
+    char name[256]; snprintf(name, sizeof name, "RbxHosting_%s", class_getName(cls));
+    Class sub = objc_getClass(name);
+    if (!sub) {
+        sub = objc_allocateClassPair(cls, name, 0);
+        class_addMethod(sub, sel_registerName("layer"), (IMP)hosted_layer, "@@:");
+        class_addMethod(sub, sel_registerName("layoutSubviews"), (IMP)hosted_layout, "v@:");
+        objc_registerClassPair(sub);
+    }
+    object_setClass(self, sub);
+}
+static void view_set_wants_layer(id self, SEL _cmd, BOOL on) {}
+static BOOL view_wants_layer(id self, SEL _cmd) { return YES; }
+static double view_backing_scale(id self, SEL _cmd) {
+    id screen = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    return ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
+}
+// WebKit on iOS rejects macOS-only preference keys (backspaceKeyNavigationEnabled, ...) with
+// NSUnknownKeyException; ignore them.
+static void wk_set_undefined(id self, SEL _cmd, id value, NSString *key) {
+    shim_log("ignored %s.%s", object_getClassName(self), key.UTF8String);
+}
+static id wk_get_undefined(id self, SEL _cmd, NSString *key) { return nil; }
+static void hook_appkit_views(void) {
+    static bool views_done, wk_done;
+    Class v = objc_getClass("UIView");
+    if (v && !views_done) {
+        views_done = true;
+        class_addMethod(v, sel_registerName("setLayer:"), (IMP)view_set_layer, "v@:@");
+        class_addMethod(v, sel_registerName("setWantsLayer:"), (IMP)view_set_wants_layer, "v@:c");
+        class_addMethod(v, sel_registerName("wantsLayer"), (IMP)view_wants_layer, "c@:");
+        class_addMethod(v, sel_registerName("backingScaleFactor"), (IMP)view_backing_scale, "d@:");
+    }
+    Class wk = objc_getClass("WKPreferences");
+    if (wk && !wk_done) {
+        wk_done = true;
+        class_replaceMethod(wk, sel_registerName("setValue:forUndefinedKey:"), (IMP)wk_set_undefined, "v@:@@");
+        class_replaceMethod(wk, sel_registerName("valueForUndefinedKey:"), (IMP)wk_get_undefined, "@@:@");
+    }
+}
+static void appkit_views_image_added(const struct mach_header *mh, intptr_t slide) { hook_appkit_views(); }
+__attribute__((constructor)) static void rbxport_hook_appkit_views(void) {
+    _dyld_register_func_for_add_image(appkit_views_image_added);
+}
