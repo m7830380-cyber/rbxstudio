@@ -782,6 +782,100 @@ def exe_to_dylib(p: Path, install_name: str) -> int:
     return entry
 
 
+def macho_sections(d: bytes) -> list[tuple[str, str, int, int, int]]:
+    """[(segment, section, vmaddr, size, fileoff)] of a thin 64-bit Mach-O."""
+    ncmds = struct.unpack_from("<I", d, 16)[0]
+    o, out = 32, []
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", d, o)
+        if cmd == LC_SEGMENT_64:
+            for s in range(struct.unpack_from("<I", d, o + 64)[0]):
+                so = o + 72 + s * 80
+                sect = d[so:so + 16].rstrip(b"\0").decode()
+                seg = d[so + 16:so + 32].rstrip(b"\0").decode()
+                addr, sz = struct.unpack_from("<QQ", d, so + 32)
+                off = struct.unpack_from("<I", d, so + 48)[0]
+                out.append((seg, sect, addr, sz, off))
+        o += size
+    return out
+
+
+def _sx(v: int, bits: int) -> int:
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
+def patch_crash_reporter(p: Path, text_vm: int) -> dict:
+    """Studio keeps the crash reporter its setupCrashHandler made in a global and calls through it
+    without null checks. Crashpad cannot start on iOS (no RobloxCrashHandler helper), so the global
+    stays null and the first crash annotation faults. Patch the store away and take the 'failed to
+    start' branch; the launcher puts a no-op reporter in the global (Info.plist RbxCrashSlot)."""
+    d = bytearray(p.read_bytes())
+    secs = macho_sections(d)
+    text = next(s for s in secs if s[:2] == ("__TEXT", "__text"))
+    cstr = next(s for s in secs if s[:2] == ("__TEXT", "__cstring"))
+    msg = b"[FLog::Output] {} : started crashpad handler for {}\0"
+    i = d.find(msg, cstr[4], cstr[4] + cstr[3])
+    if i < 0:
+        return {"error": "crashpad message not found"}
+    s_vm = cstr[2] + (i - cstr[4])
+    t0, t1 = text[4], text[4] + text[3]
+    ins = lambda fo: struct.unpack_from("<I", d, fo)[0]
+    vm = lambda fo: text[2] + (fo - t0)
+
+    def adrp(fo):
+        w = ins(fo)
+        if w & 0x9F000000 != 0x90000000:
+            return None
+        imm = _sx((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3), 21) << 12
+        return w & 31, (vm(fo) & ~0xFFF) + imm
+
+    def add_imm(fo):
+        w = ins(fo)
+        if w & 0xFFC00000 != 0x91000000:
+            return None
+        return w & 31, (w >> 5) & 31, (w >> 10) & 0xFFF
+
+    refs = []
+    for r in range(31):
+        pat = struct.pack("<I", 0x91000000 | ((s_vm & 0xFFF) << 10) | (r << 5) | r)
+        j = d.find(pat, t0, t1)
+        while j >= 0:
+            if j % 4 == 0 and j - 4 >= t0:
+                a = adrp(j - 4)
+                if a and a[0] == r and a[1] + (s_vm & 0xFFF) == s_vm:
+                    refs.append(j - 4)
+            j = d.find(pat, j + 1, t1)
+    if len(refs) != 1:
+        return {"error": f"{len(refs)} references to the crashpad message"}
+    ref = refs[0]
+    # adrp xG / add xG, xG, #lo / str x0, [xG]   (within 0x200 bytes before the message)
+    store = None
+    for fo in range(ref - 8, max(t0, ref - 0x200), -4):
+        a, b = adrp(fo - 4), add_imm(fo)
+        w = ins(fo + 4)
+        if a and b and b[0] == b[1] == a[0] and w & 0xFFFFFC00 == 0xF9000000 and (w >> 5) & 31 == a[0] \
+                and w & 31 == 0:
+            store, reg, glob = fo + 4, a[0], a[1] + b[2]
+            break
+    if store is None:
+        return {"error": "reporter store not found"}
+    cbz = loaded = None
+    for fo in range(store + 4, ref, 4):
+        w = ins(fo)
+        if loaded is None and w & 0xFFFFFC00 == 0xF9400000 and (w >> 5) & 31 == reg:
+            loaded = w & 31                                        # ldr xR, [xG]
+        elif loaded is not None and w & 0xFF00001F == 0xB4000000 | loaded:
+            cbz = fo                                               # cbz xR, failed
+            break
+    if cbz is None:
+        return {"error": "reporter null check not found"}
+    target = vm(cbz) + _sx((ins(cbz) >> 5) & 0x7FFFF, 19) * 4
+    struct.pack_into("<I", d, store, 0xD503201F)                  # nop
+    struct.pack_into("<I", d, cbz, 0x14000000 | (((target - vm(cbz)) >> 2) & 0x3FFFFFF))
+    p.write_bytes(bytes(d))
+    return {"slot": glob - text_vm, "store": hex(vm(store)), "branch": hex(vm(cbz)), "to": hex(target)}
+
+
 def prl_libs(prl: Path, qt: Path) -> list[str]:
     if not prl.exists():
         return []
@@ -956,6 +1050,8 @@ def cmd_uikit(a):
     os.replace(exe, core)
     entry = exe_to_dylib(core, f"@executable_path/{CORE}")
     info["entryoff"] = entry
+    text_vm = next(s[2] - s[4] for s in macho_sections(core.read_bytes()) if s[:2] == ("__TEXT", "__text"))
+    info["crash_reporter"] = patch_crash_reporter(core, text_vm)
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).
@@ -970,6 +1066,10 @@ def cmd_uikit(a):
 
     plist = plistlib.loads((app / "Info.plist").read_bytes())
     plist.update({"RbxEntryOffset": entry, "QtRunLoopIntegrationStackSize": QT_USER_STACK})
+    if "slot" in info["crash_reporter"]:
+        plist["RbxCrashSlot"] = info["crash_reporter"]["slot"]
+    else:
+        log("uikit: crash reporter patch skipped:", info["crash_reporter"].get("error"))
     (app / "Info.plist").write_bytes(plistlib.dumps(plist))
 
     man["machos"] = [CORE if m == main_rel else m for m in man["machos"]] + [main_rel, "Frameworks/libqios.dylib"]

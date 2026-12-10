@@ -82,6 +82,28 @@ static void report_allocators(void *core) {
         }
 }
 
+// No-op crash reporter (see port.py patch_crash_reporter). Studio calls it as obj->impl->vfunc(...);
+// slot 5 (+0x28) returns a std::string through x8, so it hands back an empty (all-zero) one.
+struct rbx_str24 { long a, b, c; };
+static long reporter_nop(void) { return 0; }
+static struct rbx_str24 reporter_nop_str(void) { return (struct rbx_str24){0, 0, 0}; }
+static void *g_reporter_vtbl[128];
+static struct { void **vtbl; long pad[31]; } g_reporter_impl;
+static struct { void **vtbl; void *impl; long pad[30]; } g_reporter;
+
+static void install_crash_reporter(const struct mach_header *hdr) {
+    long long slot = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"RbxCrashSlot"] longLongValue];
+    if (slot <= 0) return;
+    for (size_t i = 0; i < sizeof g_reporter_vtbl / sizeof *g_reporter_vtbl; i++)
+        g_reporter_vtbl[i] = (void *)reporter_nop;
+    g_reporter_vtbl[5] = (void *)reporter_nop_str;
+    g_reporter_impl.vtbl = g_reporter_vtbl;
+    g_reporter.vtbl = g_reporter_vtbl;
+    g_reporter.impl = &g_reporter_impl;
+    *(void **)((char *)hdr + slot) = &g_reporter;
+    say("launcher: no-op crash reporter at slot 0x%llx", slot);
+}
+
 static int studio_main(int argc, char **argv) {
     say("launcher: entering Studio main (argc=%d)", argc);
     int r = g_entry(argc, argv, environ, g_apple);
@@ -120,6 +142,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
             return 70;
         }
         g_entry = (studio_entry_fn)((const char *)hdr + off);
+        install_crash_reporter(hdr);
     }
 
     const char *direct = getenv("RBXPORT_DIRECT");
