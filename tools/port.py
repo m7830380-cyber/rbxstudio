@@ -955,7 +955,10 @@ def cmd_uikit(a):
     info["entryoff"] = entry
     run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
          "-fobjc-arc", "-O1", "-framework", "Foundation", "-Wl,-rpath,@executable_path/Frameworks",
-         "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m", "-o", exe])
+         "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m",
+         # Linked (not dlopened) so RbxShimCore loads at launch: dyld only honours __interpose
+         # tuples from launch-time images.
+         "-F", app / "Frameworks", "-framework", "RbxShimCore", "-o", exe])
 
     plist = plistlib.loads((app / "Info.plist").read_bytes())
     plist.update({"RbxEntryOffset": entry, "QtRunLoopIntegrationStackSize": QT_USER_STACK})

@@ -127,3 +127,47 @@ __attribute__((constructor)) static void rbxport_boot(void) {
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, NULL);
     NSSetUncaughtExceptionHandler(exception_handler);
 }
+
+// ---- libc interposes (active because the launcher links RbxShimCore at launch) ----
+// The iOS sandbox has no passwd database for the app user, so getpwuid() returns NULL, and Studio
+// dereferences pw->pw_dir unchecked (its home-directory lookup in main). Answer with $HOME.
+#include <pwd.h>
+#include <errno.h>
+#define SHIM_INTERPOSE(repl, orig) \
+    __attribute__((used)) static const struct { const void *r, *o; } _interpose_##orig \
+    __attribute__((section("__DATA,__interpose"))) = { (const void *)repl, (const void *)orig };
+
+static void fill_pw(struct passwd *pw, uid_t uid) {
+    const char *home = getenv("HOME");
+    pw->pw_name = (char *)"mobile"; pw->pw_passwd = (char *)"*";
+    pw->pw_uid = uid; pw->pw_gid = getgid(); pw->pw_change = 0; pw->pw_class = (char *)"";
+    pw->pw_gecos = (char *)"Mobile User"; pw->pw_dir = (char *)(home ? home : "/var/mobile");
+    pw->pw_shell = (char *)"/bin/sh"; pw->pw_expire = 0;
+}
+
+static struct passwd *shim_getpwuid(uid_t uid) {
+    struct passwd *r = getpwuid(uid);
+    if (r) return r;
+    static struct passwd pw; fill_pw(&pw, uid);
+    SHIM_ONCE("getpwuid fallback");
+    return &pw;
+}
+static struct passwd *shim_getpwnam(const char *name) {
+    struct passwd *r = getpwnam(name);
+    if (r) return r;
+    static struct passwd pw; fill_pw(&pw, getuid());
+    SHIM_ONCE("getpwnam fallback");
+    return &pw;
+}
+static int shim_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t len, struct passwd **out) {
+    int e = getpwuid_r(uid, pw, buf, len, out);
+    if (e == 0 && *out) return 0;
+    const char *home = getenv("HOME"); if (!home) home = "/var/mobile";
+    if (strlen(home) + 1 > len) { *out = NULL; return ERANGE; }
+    fill_pw(pw, uid); strcpy(buf, home); pw->pw_dir = buf; *out = pw;
+    SHIM_ONCE("getpwuid_r fallback");
+    return 0;
+}
+SHIM_INTERPOSE(shim_getpwuid, getpwuid)
+SHIM_INTERPOSE(shim_getpwnam, getpwnam)
+SHIM_INTERPOSE(shim_getpwuid_r, getpwuid_r)
