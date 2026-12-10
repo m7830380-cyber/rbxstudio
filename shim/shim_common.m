@@ -247,37 +247,88 @@ static CFURLRef shim_CFBundleCopyExecutableURL(CFBundleRef b) {
 }
 SHIM_INTERPOSE(shim_CFBundleCopyExecutableURL, CFBundleCopyExecutableURL)
 
-// Log lookups of Studio's settings files so a missing one shows the path it was looked for at.
+// Studio derives some paths from the real <app> (not the reported <app>/Studio/bin) and looks for
+// <app>/../Resources/..., i.e. <container>/Resources/... outside the bundle. Redirect those
+// lookups to <app>/Studio/Resources/..., and log lookups of settings files so a missing one shows
+// the path it was looked for at.
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <dispatch/dispatch.h>
+#include <dirent.h>
+static char g_bad1[PATH_MAX], g_bad2[PATH_MAX], g_good[PATH_MAX];
+static size_t g_bad1_len, g_bad2_len;
+static void redirect_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char real[PATH_MAX]; uint32_t n = sizeof real;
+        if (_NSGetExecutablePath(real, &n) != 0) return;
+        char a[PATH_MAX]; strlcpy(a, real, sizeof a);
+        char app[PATH_MAX]; strlcpy(app, dirname(a), sizeof app);          // <app>
+        char c[PATH_MAX]; strlcpy(c, app, sizeof c);
+        snprintf(g_bad1, sizeof g_bad1, "%s/Resources/", dirname(c));       // <container>/Resources/
+        snprintf(g_bad2, sizeof g_bad2, "%s/../Resources/", app);           // <app>/../Resources/
+        snprintf(g_good, sizeof g_good, "%s/Studio/Resources/", app);
+        g_bad1_len = strlen(g_bad1); g_bad2_len = strlen(g_bad2);
+    });
+}
+// Returns p, or buf holding the redirected path.
+static const char *redirect(const char *p, char *buf, size_t size) {
+    if (!p) return p;
+    redirect_init();
+    const char *rest = NULL;
+    if (g_bad1_len && strncmp(p, g_bad1, g_bad1_len) == 0) rest = p + g_bad1_len;
+    else if (g_bad2_len && strncmp(p, g_bad2, g_bad2_len) == 0) rest = p + g_bad2_len;
+    if (!rest) return p;
+    snprintf(buf, size, "%s%s", g_good, rest);
+    return buf;
+}
 static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem") || strstr(p, ".xml")); }
 static int shim_stat(const char *p, struct stat *st) {
-    int r = stat(p, st);
-    if (watched_path(p)) shim_log("stat %s -> %d", p, r);
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    int r = stat(q, st);
+    if (watched_path(p) || q != p) shim_log("stat %s -> %d", q, r);
     return r;
 }
 SHIM_INTERPOSE(shim_stat, stat)
+static int shim_lstat(const char *p, struct stat *st) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return lstat(q, st);
+}
+SHIM_INTERPOSE(shim_lstat, lstat)
 static FILE *shim_fopen(const char *p, const char *m) {
-    FILE *f = fopen(p, m);
-    if (watched_path(p)) shim_log("fopen %s -> %p", p, (void *)f);
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    FILE *f = fopen(q, m);
+    if (watched_path(p) || q != p) shim_log("fopen %s -> %p", q, (void *)f);
     return f;
 }
 SHIM_INTERPOSE(shim_fopen, fopen)
 static int shim_access(const char *p, int mode) {
-    int r = access(p, mode);
-    if (watched_path(p)) shim_log("access %s -> %d", p, r);
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    int r = access(q, mode);
+    if (watched_path(p) || q != p) shim_log("access %s -> %d", q, r);
     return r;
 }
 SHIM_INTERPOSE(shim_access, access)
-#include <fcntl.h>
-#include <stdarg.h>
 static int shim_open(const char *p, int flags, ...) {
     int mode = 0;
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
-    int r = open(p, flags, mode);
-    if (watched_path(p)) shim_log("open %s -> %d", p, r);
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    int r = open(q, flags, mode);
+    if (watched_path(p) || q != p) shim_log("open %s -> %d", q, r);
     return r;
 }
 SHIM_INTERPOSE(shim_open, open)
+static DIR *shim_opendir(const char *p) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return opendir(q);
+}
+SHIM_INTERPOSE(shim_opendir, opendir)
+static char *shim_realpath(const char *p, char *out) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return realpath(q, out);
+}
+SHIM_INTERPOSE(shim_realpath, realpath)
 
 static IMP g_orig_resource_path;
 static id bundle_resource_path(id self, SEL _cmd) {
