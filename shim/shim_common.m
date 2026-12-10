@@ -823,7 +823,8 @@ static void patch_device(id dev) {
     if (!dev) return;
     @synchronized ([NSObject class]) {
         Class cls = object_getClass(dev);
-        g_metal_sim = strncmp(class_getName(cls), "MTLSim", 6) == 0;
+        // MTLSim* normally, but MTLDebugDevice wraps it under API validation: also check the sim env.
+        g_metal_sim = strncmp(class_getName(cls), "MTLSim", 6) == 0 || getenv("SIMULATOR_UDID") || getenv("SIMULATOR_DEVICE_NAME");
         if (!g_newlib_orig) {
             SEL ls = sel_registerName("newLibraryWithData:error:");
             Method lm = class_getInstanceMethod(cls, ls);
