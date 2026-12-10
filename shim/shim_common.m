@@ -612,7 +612,6 @@ __attribute__((constructor)) static void rbxport_hook_appkit_views(void) {
 // nil); iOS Metal asserts instead. Return nil for BC formats when the device lacks BC support, so
 // Studio takes its non-BC texture path.
 extern id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
-extern NSArray *MTLCopyAllDevices(void) __attribute__((ns_returns_retained));
 static IMP g_newtex_orig;
 static bool is_bc_format(NSUInteger f) { return (f >= 130 && f <= 143) || (f >= 150 && f <= 153); }
 // macOS-only MTLStorageModeManaged (1) asserts in iOS Metal. Remap: shared for CPU-visible
@@ -877,13 +876,22 @@ __attribute__((ns_returns_retained)) static id shim_MTLCreateSystemDefaultDevice
     patch_device(d);
     return d;
 }
-__attribute__((ns_returns_retained)) static NSArray *shim_MTLCopyAllDevices(void) {
-    NSArray *a = MTLCopyAllDevices();
-    for (id d in a) patch_device(d);
-    return a;
-}
 SHIM_INTERPOSE(shim_MTLCreateSystemDefaultDevice, MTLCreateSystemDefaultDevice);
-SHIM_INTERPOSE(shim_MTLCopyAllDevices, MTLCopyAllDevices);
+// MTLCopyAllDevices only exists from iOS 18; iOS 16 dyld refuses to load anything that binds it.
+// The port routes Studio's import here (it is missing from the iOS 16.2 runtime), so look the real
+// one up at run time and fall back to the single system device.
+NSArray *shim_MTLCopyAllDevices(void) __asm__("_MTLCopyAllDevices") __attribute__((ns_returns_retained));
+NSArray *shim_MTLCopyAllDevices(void) {
+    void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_NOLOAD);
+    CFArrayRef (*real)(void) = metal ? (CFArrayRef (*)(void))dlsym(metal, "MTLCopyAllDevices") : NULL;
+    if (real && (void *)real != (void *)shim_MTLCopyAllDevices) {
+        NSArray *a = CFBridgingRelease(real());
+        for (id d in a) patch_device(d);
+        return a;
+    }
+    id d = shim_MTLCreateSystemDefaultDevice();
+    return d ? @[ d ] : @[];
+}
 
 // ---- Carbon Text Input Sources (keyboard layout) ----
 // Studio copies the current layout's 'uchr' data (CFDataCreateCopy on the property) and translates

@@ -311,6 +311,9 @@ class TBD:
         seen.add(install_name)
         syms, reex = self.docs[install_name]
         out = set(syms)
+        real = runtime_exports(install_name)
+        if real is not None:                       # drop symbols newer than the target iOS
+            out &= real
         for r in reex:
             if r not in seen:
                 out |= self.exports(r, seen) or set()
@@ -322,6 +325,32 @@ class TBD:
             if self.exists(p):
                 return p
         return None
+
+
+# The SDK's .tbd files list every symbol up to the newest iOS. The phone runs an older iOS
+# (IOS_RUNTIME_ROOT: an iOS simulator runtime's RuntimeRoot of that version), so a symbol only
+# counts as present if that runtime's binary really exports it; otherwise dyld aborts at launch.
+_RT_CACHE: dict[str, set | None] = {}
+
+
+def runtime_exports(install_name: str) -> set | None:
+    root = os.environ.get("IOS_RUNTIME_ROOT")
+    if not root:
+        return None
+    if install_name in _RT_CACHE:
+        return _RT_CACHE[install_name]
+    f = Path(root) / install_name.lstrip("/")
+    res = None
+    if f.is_file():
+        r = subprocess.run(["nm", "-gUj", "-arch", "arm64", str(f)], capture_output=True, text=True)
+        if r.returncode != 0:
+            r = subprocess.run(["nm", "-gUj", str(f)], capture_output=True, text=True)
+        if r.returncode == 0:
+            res = {x.strip() for x in r.stdout.splitlines() if x.strip() and not x.endswith(":")}
+    if res is None:
+        log(f"runtime: no binary for {install_name} under {root}; trusting the SDK")
+    _RT_CACHE[install_name] = res
+    return res
 
 
 # ---------------------------------------------------------------------------------------------
@@ -515,6 +544,9 @@ def cmd_analyze(a):
     # classify missing symbols with the real macOS libraries on this host
     kinds = classify([(dep, s) for dep, syms in missing.items() for s in syms], work)
 
+    if os.environ.get("IOS_RUNTIME_ROOT"):
+        checked = sum(1 for v in _RT_CACHE.values() if v is not None)
+        log(f"runtime check: {checked}/{len(_RT_CACHE)} libraries read from {os.environ['IOS_RUNTIME_ROOT']}")
     for dep, info in deps_info.items():
         info["missing"] = len(missing.get(dep, {}))
         info["shim"] = (not info["exists"]) or info["missing"] > 0

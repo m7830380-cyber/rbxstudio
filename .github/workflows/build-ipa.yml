@@ -108,6 +108,23 @@ jobs:
           path: ~/qt-ios
           key: ${{ steps.qtcache.outputs.cache-primary-key }}
 
+      # The phone runs iOS 16.2. Its simulator runtime is the symbol oracle for the port (anything the
+      # SDK has but iOS 16.2 lacks gets shimmed) and the device for the simulator test.
+      - name: Install iOS 16.2 simulator runtime
+        timeout-minutes: 25
+        run: |
+          if ! xcrun simctl list runtimes | grep -q "iOS 16.2"; then
+            sudo xcodebuild -downloadPlatform iOS -buildVersion 16.2 \
+              || xcodes runtimes install "iOS 16.2" \
+              || sudo xcodes runtimes install "iOS 16.2"
+          fi
+          root=$(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          rs = [r for r in json.load(sys.stdin)["runtimes"] if r.get("version", "").startswith("16.2")]
+          print(rs[0]["bundlePath"] + "/Contents/Resources/RuntimeRoot")')
+          ls "$root/System/Library/Frameworks/Metal.framework/"
+          echo "IOS_RUNTIME_ROOT=$root" >> "$GITHUB_ENV"
+
       - name: Port
         env:
           KEEP_COCOA: ${{ inputs.keep_cocoa }}
@@ -121,18 +138,6 @@ jobs:
           xcodebuild -version
           python3 tools/port.py all --zip build/studio.zip --work build/work \
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
-
-      # The phone runs iOS 16.2, so test on that simulator runtime, not the runner's newest.
-      - name: Install iOS 16.2 simulator runtime
-        if: ${{ inputs.simtest }}
-        continue-on-error: true
-        timeout-minutes: 25
-        run: |
-          xcrun simctl list runtimes | grep -q "iOS 16.2" && exit 0
-          sudo xcodebuild -downloadPlatform iOS -buildVersion 16.2 \
-            || xcodes runtimes install "iOS 16.2" \
-            || sudo xcodes runtimes install "iOS 16.2"
-          xcrun simctl list runtimes
 
       - name: Simulator test
         if: ${{ inputs.simtest }}
