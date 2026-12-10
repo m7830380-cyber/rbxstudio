@@ -582,14 +582,77 @@ extern id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained)
 extern NSArray *MTLCopyAllDevices(void) __attribute__((ns_returns_retained));
 static IMP g_newtex_orig;
 static bool is_bc_format(NSUInteger f) { return (f >= 130 && f <= 143) || (f >= 150 && f <= 153); }
+// macOS-only MTLStorageModeManaged (1) asserts in iOS Metal. Remap: shared for CPU-visible
+// resources, private for depth/stencil and multisample textures (iOS forbids shared ones).
+static bool g_dev_has_bc;
+static bool is_depth_format(NSUInteger f) { return f == 250 || f == 252 || f == 253 || f == 255 || (f >= 260 && f <= 262); }
+static void fix_tex_desc(id desc) {
+    SEL gsm = sel_registerName("storageMode");
+    if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, gsm) != 1) return;
+    NSUInteger pf = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat"));
+    NSUInteger tt = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("textureType"));
+    NSUInteger mode = (is_depth_format(pf) || tt == 4 || tt == 8) ? 2 : 0;
+    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setStorageMode:"), mode);
+    static int logged;
+    if (logged++ < 3) shim_log("texture storageMode managed -> %s", mode ? "private" : "shared");
+}
+static NSUInteger fix_res_opts(NSUInteger o) {
+    if (((o >> 4) & 0xf) == 1) {
+        static int logged;
+        if (logged++ < 3) shim_log("buffer storageMode managed -> shared");
+        o &= ~(NSUInteger)0xf0;
+    }
+    return o;
+}
 static id shim_newtex(id self, SEL _cmd, id desc) {
     NSUInteger pf = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat"));
-    if (is_bc_format(pf)) {
+    if (!g_dev_has_bc && is_bc_format(pf)) {
         static int logged;
         if (logged++ < 3) shim_log("newTextureWithDescriptor: BC pixelFormat %lu unsupported -> nil", (unsigned long)pf);
         return nil;
     }
+    fix_tex_desc(desc);
     return ((id (*)(id, SEL, id))g_newtex_orig)(self, _cmd, desc);
+}
+static IMP g_newbuf_len, g_newbuf_bytes, g_newbuf_nocopy, g_newheap, g_buftex, g_newtex_ios;
+static id shim_newbuf_len(id self, SEL _cmd, NSUInteger len, NSUInteger o) {
+    return ((id (*)(id, SEL, NSUInteger, NSUInteger))g_newbuf_len)(self, _cmd, len, fix_res_opts(o));
+}
+static id shim_newbuf_bytes(id self, SEL _cmd, const void *b, NSUInteger len, NSUInteger o) {
+    return ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))g_newbuf_bytes)(self, _cmd, b, len, fix_res_opts(o));
+}
+static id shim_newbuf_nocopy(id self, SEL _cmd, void *b, NSUInteger len, NSUInteger o, id dealloc) {
+    return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))g_newbuf_nocopy)(self, _cmd, b, len, fix_res_opts(o), dealloc);
+}
+static id shim_newheap(id self, SEL _cmd, id desc) {
+    SEL gsm = sel_registerName("storageMode");
+    if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, gsm) == 1)
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setStorageMode:"), 2);
+    return ((id (*)(id, SEL, id))g_newheap)(self, _cmd, desc);
+}
+static id shim_buftex(id self, SEL _cmd, id desc, NSUInteger off, NSUInteger bpr) {
+    if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("storageMode")) == 1)
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setStorageMode:"), 0);
+    return ((id (*)(id, SEL, id, NSUInteger, NSUInteger))g_buftex)(self, _cmd, desc, off, bpr);
+}
+static id shim_newtex_ios(id self, SEL _cmd, id desc, void *surf, NSUInteger plane) {
+    if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("storageMode")) == 1)
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setStorageMode:"), 0);
+    return ((id (*)(id, SEL, id, void *, NSUInteger))g_newtex_ios)(self, _cmd, desc, surf, plane);
+}
+// Managed-resource sync calls that iOS objects lack: shared memory is coherent, so no-ops.
+static void shim_noop_1(id self, SEL _cmd, NSRange r) {}
+static void shim_noop_obj(id self, SEL _cmd, id o) {}
+static void shim_noop_tex(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level) {}
+static void add_noop(Class c, const char *sel, IMP imp, const char *types) {
+    if (c && !class_getInstanceMethod(c, sel_registerName(sel))) class_addMethod(c, sel_registerName(sel), imp, types);
+}
+static IMP swizzle_dev(Class cls, const char *sel, IMP repl) {
+    Method m = class_getInstanceMethod(cls, sel_registerName(sel));
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    class_replaceMethod(cls, sel_registerName(sel), repl, method_getTypeEncoding(m));
+    return orig;
 }
 // Studio's shader pack holds macOS metallibs (header platform 0x8001). Clear the macOS bit so iOS
 // Metal accepts the container; the AIR inside is compiled by the device's GPU compiler.
@@ -626,15 +689,35 @@ static void patch_device(id dev) {
                 class_replaceMethod(cls, ls, (IMP)shim_newlib, method_getTypeEncoding(lm));
             }
         }
-        SEL bcq = sel_registerName("supportsBCTextureCompression");
-        if ([dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq)) return;
         if (g_newtex_orig) return;
-        SEL s = sel_registerName("newTextureWithDescriptor:");
-        Method m = class_getInstanceMethod(cls, s);
-        if (!m) return;
-        g_newtex_orig = method_getImplementation(m);
-        class_replaceMethod(cls, s, (IMP)shim_newtex, method_getTypeEncoding(m));
-        shim_log("device %s: no BC texture support, BC textures disabled", class_getName(cls));
+        SEL bcq = sel_registerName("supportsBCTextureCompression");
+        g_dev_has_bc = [dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq);
+        g_newtex_orig = swizzle_dev(cls, "newTextureWithDescriptor:", (IMP)shim_newtex);
+        g_newtex_ios = swizzle_dev(cls, "newTextureWithDescriptor:iosurface:plane:", (IMP)shim_newtex_ios);
+        g_newbuf_len = swizzle_dev(cls, "newBufferWithLength:options:", (IMP)shim_newbuf_len);
+        g_newbuf_bytes = swizzle_dev(cls, "newBufferWithBytes:length:options:", (IMP)shim_newbuf_bytes);
+        g_newbuf_nocopy = swizzle_dev(cls, "newBufferWithBytesNoCopy:length:options:deallocator:", (IMP)shim_newbuf_nocopy);
+        g_newheap = swizzle_dev(cls, "newHeapWithDescriptor:", (IMP)shim_newheap);
+        shim_log("device %s: BC %s; managed storage remapped", class_getName(cls), g_dev_has_bc ? "yes" : "no (BC textures disabled)");
+        // Find the concrete buffer and blit-encoder classes and give them the macOS sync calls.
+        void *buf = ((void *(*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, sel_registerName("newBufferWithLength:options:"), 16, 0);
+        if (buf) {
+            Class bc = object_getClass((__bridge id)buf);
+            add_noop(bc, "didModifyRange:", (IMP)shim_noop_1, "v@:{_NSRange=QQ}");
+            g_buftex = swizzle_dev(bc, "newTextureWithDescriptor:offset:bytesPerRow:", (IMP)shim_buftex);
+            CFRelease(buf);
+        }
+        void *q = ((void *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
+        id cb = q ? ((id (*)(id, SEL))objc_msgSend)((__bridge id)q, sel_registerName("commandBuffer")) : nil;
+        id enc = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("blitCommandEncoder")) : nil;
+        if (enc) {
+            Class ec = object_getClass(enc);
+            add_noop(ec, "synchronizeResource:", (IMP)shim_noop_obj, "v@:@");
+            add_noop(ec, "synchronizeTexture:slice:level:", (IMP)shim_noop_tex, "v@:@QQ");
+            ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
+            shim_log("blit encoder %s: managed sync calls are no-ops", class_getName(ec));
+        }
+        if (q) CFRelease(q);
     }
 }
 __attribute__((ns_returns_retained)) static id shim_MTLCreateSystemDefaultDevice(void) {
