@@ -686,6 +686,7 @@ static IMP swizzle_dev(Class cls, const char *sel, IMP repl) {
 // Studio's shader pack holds macOS metallibs (header platform 0x8001). Clear the macOS bit so iOS
 // Metal accepts the container; the AIR inside is compiled by the device's GPU compiler.
 static IMP g_newlib_orig;
+static bool g_metal_sim;
 static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     const void *p = NULL; size_t n = 0;
     dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
@@ -694,6 +695,9 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
         void *copy = malloc(n);
         memcpy(copy, p, n);
         ((uint8_t *)copy)[5] &= 0x7f;
+        // Header byte 11 is the target OS (0 = unspecified in Studio's pack). The simulator's
+        // Metal refuses pipelines from libraries not marked as simulator (0x87) builds.
+        if (g_metal_sim && n > 16) ((uint8_t *)copy)[11] = 0x87;
         dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
         r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
         static int logged;
@@ -706,10 +710,31 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     (void)map;
     return r;
 }
+// Diagnostics: Studio's main thread waits for GPU frame completions; log whether they happen.
+static IMP g_cb_commit, g_cb_addcompleted;
+static _Atomic long g_commits, g_completions;
+static void shim_cb_commit(id self, SEL _cmd) {
+    long n = ++g_commits;
+    if (n <= 5 || n % 300 == 0) shim_log("cb commit #%ld (completed %ld)", n, (long)g_completions);
+    ((void (*)(id, SEL))g_cb_commit)(self, _cmd);
+}
+static void shim_cb_addcompleted(id self, SEL _cmd, void (^handler)(id)) {
+    void (^wrapped)(id) = ^(id cb) {
+        long n = ++g_completions;
+        long st = ((long (*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
+        if (n <= 5 || n % 300 == 0 || st == 5) {
+            id e = ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("error"));
+            shim_log("cb completed #%ld status %ld %s", n, st, e ? [[e description] UTF8String] : "");
+        }
+        if (handler) handler(cb);
+    };
+    ((void (*)(id, SEL, id))g_cb_addcompleted)(self, _cmd, wrapped);
+}
 static void patch_device(id dev) {
     if (!dev) return;
     @synchronized ([NSObject class]) {
         Class cls = object_getClass(dev);
+        g_metal_sim = strncmp(class_getName(cls), "MTLSim", 6) == 0;
         if (!g_newlib_orig) {
             SEL ls = sel_registerName("newLibraryWithData:error:");
             Method lm = class_getInstanceMethod(cls, ls);
@@ -738,6 +763,12 @@ static void patch_device(id dev) {
         }
         void *q = ((void *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
         id cb = q ? ((id (*)(id, SEL))objc_msgSend)((__bridge id)q, sel_registerName("commandBuffer")) : nil;
+        if (cb) {
+            Class cbc = object_getClass(cb);
+            g_cb_commit = swizzle_dev(cbc, "commit", (IMP)shim_cb_commit);
+            g_cb_addcompleted = swizzle_dev(cbc, "addCompletedHandler:", (IMP)shim_cb_addcompleted);
+            shim_log("command buffer %s: commit/completion logging on", class_getName(cbc));
+        }
         id enc = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("blitCommandEncoder")) : nil;
         if (enc) {
             Class ec = object_getClass(enc);
