@@ -398,7 +398,11 @@ def cmd_prepare(a):
     app.mkdir(parents=True)
 
     copy_tree_contents(contents / "MacOS", app, skip=DROP_MACOS)
-    copy_tree_contents(contents / "Resources", app)
+    # Studio resolves its content as <executable dir>/../Resources. The shim reports the executable
+    # as <app>/MacOS/<name> (an empty directory here), so Resources stays a directory of its own.
+    copy_tree_contents(contents / "Resources", app / "Resources")
+    (app / "MacOS").mkdir()
+    (app / "MacOS" / ".keep").write_text("")
 
     fwdst = app / "Frameworks"
     fwdst.mkdir()
