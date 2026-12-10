@@ -399,10 +399,11 @@ def cmd_prepare(a):
 
     copy_tree_contents(contents / "MacOS", app, skip=DROP_MACOS)
     # Studio resolves its content as <executable dir>/../Resources. The shim reports the executable
-    # as <app>/MacOS/<name> (an empty directory here), so Resources stays a directory of its own.
-    copy_tree_contents(contents / "Resources", app / "Resources")
-    (app / "MacOS").mkdir()
-    (app / "MacOS" / ".keep").write_text("")
+    # as <app>/Studio/bin/<name>, so the content lives in <app>/Studio/Resources. A top-level
+    # Resources (or MacOS) directory would make iOS read the app as an old-style macOS bundle.
+    copy_tree_contents(contents / "Resources", app / "Studio" / "Resources")
+    (app / "Studio" / "bin").mkdir()
+    (app / "Studio" / "bin" / "README").write_text("Studio reports its executable here; see shim_common.m\n")
 
     fwdst = app / "Frameworks"
     fwdst.mkdir()

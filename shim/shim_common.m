@@ -199,9 +199,10 @@ __attribute__((constructor)) static void rbxport_hook_alert(void) {
 
 // ---- macOS bundle layout ----
 // Studio finds its content as <dir of executable>/../Resources (Contents/MacOS/../Resources on macOS).
-// The IPA keeps Studio's Resources in <app>/Resources and an empty <app>/MacOS, and the executable is
-// reported as <app>/MacOS/<name> so that relative path resolves. NSBundle.mainBundle.resourcePath
-// likewise answers <app>/Resources, as it does on macOS.
+// The IPA keeps Studio's Resources in <app>/Studio/Resources and an almost empty <app>/Studio/bin,
+// and the executable is reported as <app>/Studio/bin/<name> so that relative path resolves.
+// NSBundle.mainBundle.resourcePath likewise answers <app>/Studio/Resources. (A top-level Resources
+// directory would make iOS treat the app as an old-style bundle and miss its Info.plist.)
 #include <libgen.h>
 #include <limits.h>
 static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
@@ -210,7 +211,7 @@ static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
     char d[PATH_MAX], b[PATH_MAX];
     strlcpy(d, real, sizeof d); strlcpy(b, real, sizeof b);
     char out[PATH_MAX];
-    int len = snprintf(out, sizeof out, "%s/MacOS/%s", dirname(d), basename(b));
+    int len = snprintf(out, sizeof out, "%s/Studio/bin/%s", dirname(d), basename(b));
     if (len < 0 || (uint32_t)len + 1 > *bufsize) { *bufsize = (uint32_t)len + 1; return -1; }
     memcpy(buf, out, (size_t)len + 1);
     return 0;
@@ -220,13 +221,13 @@ SHIM_INTERPOSE(shim_NSGetExecutablePath, _NSGetExecutablePath)
 static IMP g_orig_resource_path;
 static id bundle_resource_path(id self, SEL _cmd) {
     if (self == (id)[NSBundle mainBundle])
-        return [[(NSBundle *)self bundlePath] stringByAppendingPathComponent:@"Resources"];
+        return [[(NSBundle *)self bundlePath] stringByAppendingPathComponent:@"Studio/Resources"];
     return ((id (*)(id, SEL))g_orig_resource_path)(self, _cmd);
 }
 static IMP g_orig_resource_url;
 static id bundle_resource_url(id self, SEL _cmd) {
     if (self == (id)[NSBundle mainBundle])
-        return [NSURL fileURLWithPath:[[(NSBundle *)self bundlePath] stringByAppendingPathComponent:@"Resources"] isDirectory:YES];
+        return [NSURL fileURLWithPath:[[(NSBundle *)self bundlePath] stringByAppendingPathComponent:@"Studio/Resources"] isDirectory:YES];
     return ((id (*)(id, SEL))g_orig_resource_url)(self, _cmd);
 }
 __attribute__((constructor)) static void rbxport_hook_bundle(void) {
