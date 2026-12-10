@@ -59,6 +59,7 @@ static void *load(NSString *path) {
 }
 
 #include <malloc/malloc.h>
+#include <mach/mach.h>
 // Which image each allocator entry point resolves to, globally and from Studio's own image.
 // On macOS Studio is the main executable, so its weak operator new/delete override every image's;
 // as a dlopened dylib that coalescing may differ, and mixed allocators corrupt the heap.
