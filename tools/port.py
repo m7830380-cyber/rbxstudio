@@ -412,7 +412,8 @@ def cmd_prepare(a):
     settings = found[0].read_bytes() if found else (
         b'<?xml version="1.0" encoding="UTF-8"?>\n<Settings>\n\t<ContentFolder>content</ContentFolder>\n'
         b'\t<BaseUrl>https://www.roblox.com</BaseUrl>\n</Settings>\n')
-    for d in (app / "Studio" / "bin", app / "Studio" / "Resources"):
+    # Studio checks QCoreApplication::applicationDirPath() (the real <app>) and <that>/../Resources.
+    for d in (app, app / "Studio" / "bin", app / "Studio" / "Resources"):
         if not (d / "AppSettings.xml").exists():
             (d / "AppSettings.xml").write_bytes(settings)
 
