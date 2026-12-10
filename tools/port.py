@@ -412,6 +412,15 @@ def cmd_prepare(a):
     settings = found[0].read_bytes() if found else (
         b'<?xml version="1.0" encoding="UTF-8"?>\n<Settings>\n\t<ContentFolder>content</ContentFolder>\n'
         b'\t<BaseUrl>https://www.roblox.com</BaseUrl>\n</Settings>\n')
+    # Studio reads its CA bundle from applicationDirPath()/ssl/cacert.pem and .../cacert.pem
+    # (applicationDirPath() is the real <app>); without it every HTTPS request fails.
+    pem = app / "Studio" / "Resources" / "ssl" / "cacert.pem"
+    if pem.exists():
+        (app / "ssl").mkdir(exist_ok=True)
+        shutil.copy2(pem, app / "ssl" / "cacert.pem")
+        shutil.copy2(pem, app / "cacert.pem")
+    else:
+        log("warning: Resources/ssl/cacert.pem not in package")
     # Studio checks QCoreApplication::applicationDirPath() (the real <app>) and <that>/../Resources.
     for d in (app, app / "Studio" / "bin", app / "Studio" / "Resources"):
         if not (d / "AppSettings.xml").exists():
