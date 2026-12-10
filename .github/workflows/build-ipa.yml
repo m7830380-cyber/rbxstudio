@@ -122,6 +122,18 @@ jobs:
           python3 tools/port.py all --zip build/studio.zip --work build/work \
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
 
+      # The phone runs iOS 16.2, so test on that simulator runtime, not the runner's newest.
+      - name: Install iOS 16.2 simulator runtime
+        if: ${{ inputs.simtest }}
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          xcrun simctl list runtimes | grep -q "iOS 16.2" && exit 0
+          sudo xcodebuild -downloadPlatform iOS -buildVersion 16.2 \
+            || xcodes runtimes install "iOS 16.2" \
+            || sudo xcodes runtimes install "iOS 16.2"
+          xcrun simctl list runtimes
+
       - name: Simulator test
         if: ${{ inputs.simtest }}
         continue-on-error: true

@@ -81,12 +81,17 @@ def pick_device() -> tuple[str, str]:
     if not ios:
         raise SystemExit("no iOS simulator runtime on this runner")
     ios.sort(key=lambda r: [int(x) for x in r["version"].split(".")])
-    runtime = ios[-1]
+    # Match the target phone (iOS 16.2) when that runtime is installed; otherwise the
+    # oldest runtime >= 16, so the test stays as close to the device as the runner allows.
+    want = os.environ.get("SIM_IOS", "16.2")
+    exact = [r for r in ios if r["version"] == want or r["version"].startswith(want + ".")]
+    old16 = [r for r in ios if int(r["version"].split(".")[0]) >= 16]
+    runtime = (exact or old16 or ios)[0]
     types = [t["identifier"] for t in runtime.get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
     if not types:
         types = [t["identifier"] for t in json.loads(sh(["xcrun", "simctl", "list", "devicetypes", "-j"]).stdout)
                  ["devicetypes"] if "iPhone" in t["name"]]
-    pref = [t for t in types if "Pro-Max" in t] or types
+    pref = [t for t in types if t.endswith("iPhone-14-Pro-Max")] or [t for t in types if "Pro-Max" in t] or types
     return runtime["identifier"], pref[-1]
 
 
