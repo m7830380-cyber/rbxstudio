@@ -425,8 +425,9 @@ static CGRect screen_frame(id self, SEL _cmd) {
 static id screen_desc(id self, SEL _cmd) {
     CGRect b = screen_frame(self, _cmd);
     double sc = screen_scale(self);
-    return @{ @"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:b.size],
-              @"NSDeviceResolution": [NSValue valueWithCGSize:CGSizeMake(72 * sc, 72 * sc)] };
+    CGSize res = { 72 * sc, 72 * sc };
+    return @{ @"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithBytes:&b.size objCType:@encode(CGSize)],
+              @"NSDeviceResolution": [NSValue valueWithBytes:&res objCType:@encode(CGSize)] };
 }
 static id screen_name(id self, SEL _cmd) { return @"Built-in Display"; }
 static id screen_screens(id self, SEL _cmd) {
