@@ -404,6 +404,17 @@ def cmd_prepare(a):
     copy_tree_contents(contents / "Resources", app / "Studio" / "Resources")
     (app / "Studio" / "bin").mkdir()
     (app / "Studio" / "bin" / "README").write_text("Studio reports its executable here; see shim_common.m\n")
+    # AppSettings.xml is written by the Mac installer, not shipped in the package. Studio throws
+    # "'AppSettings.xml' not found" without it; put one next to the reported executable and in
+    # Resources (whichever it reads), reusing the package's copy if there is one.
+    found = sorted(src.rglob("AppSettings.xml"))
+    log("AppSettings.xml in package:", [str(f.relative_to(src)) for f in found] or "none")
+    settings = found[0].read_bytes() if found else (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n<Settings>\n\t<ContentFolder>content</ContentFolder>\n'
+        b'\t<BaseUrl>https://www.roblox.com</BaseUrl>\n</Settings>\n')
+    for d in (app / "Studio" / "bin", app / "Studio" / "Resources"):
+        if not (d / "AppSettings.xml").exists():
+            (d / "AppSettings.xml").write_bytes(settings)
 
     fwdst = app / "Frameworks"
     fwdst.mkdir()

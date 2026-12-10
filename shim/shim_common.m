@@ -228,6 +228,28 @@ static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
 }
 SHIM_INTERPOSE(shim_NSGetExecutablePath, _NSGetExecutablePath)
 
+// Log lookups of Studio's settings files so a missing one shows the path it was looked for at.
+#include <sys/stat.h>
+static bool watched_path(const char *p) { return p && strstr(p, "AppSettings"); }
+static int shim_stat(const char *p, struct stat *st) {
+    int r = stat(p, st);
+    if (watched_path(p)) shim_log("stat %s -> %d", p, r);
+    return r;
+}
+SHIM_INTERPOSE(shim_stat, stat)
+static FILE *shim_fopen(const char *p, const char *m) {
+    FILE *f = fopen(p, m);
+    if (watched_path(p)) shim_log("fopen %s -> %p", p, (void *)f);
+    return f;
+}
+SHIM_INTERPOSE(shim_fopen, fopen)
+static int shim_access(const char *p, int mode) {
+    int r = access(p, mode);
+    if (watched_path(p)) shim_log("access %s -> %d", p, r);
+    return r;
+}
+SHIM_INTERPOSE(shim_access, access)
+
 static IMP g_orig_resource_path;
 static id bundle_resource_path(id self, SEL _cmd) {
     if (self == (id)[NSBundle mainBundle])
