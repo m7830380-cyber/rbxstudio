@@ -315,7 +315,7 @@ static int shim_open(const char *p, int flags, ...) {
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
     char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
     int r = open(q, flags, mode);
-    if (watched_path(p) || q != p) shim_log("open %s -> %d", q, r);
+    if (watched_path(p) || q != p || (flags & O_TRUNC)) shim_log("open %s flags %#x -> %d", q, flags, r);
     return r;
 }
 SHIM_INTERPOSE(shim_open, open)
@@ -329,6 +329,35 @@ static char *shim_realpath(const char *p, char *out) {
     return realpath(q, out);
 }
 SHIM_INTERPOSE(shim_realpath, realpath)
+
+// Writable shared file mappings: Studio's MemoryProfilingStorage maps a file it ftruncates, then
+// writes into it. In the simulator the first write SIGBUSed at offset 0 (file shorter than the
+// mapping). Make sure the file covers the mapping before handing it out, and log what happened.
+#include <sys/mman.h>
+static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    if (fd >= 0 && (flags & MAP_SHARED) && (prot & PROT_WRITE)) {
+        struct stat st;
+        int sr = fstat(fd, &st);
+        char path[PATH_MAX] = "?";
+        fcntl(fd, F_GETPATH, path);
+        if (sr == 0 && S_ISREG(st.st_mode) && st.st_size < off + (off_t)len) {
+            int tr = ftruncate(fd, off + (off_t)len);
+            shim_log("mmap %s: file %lld < %lld, ftruncate -> %d (errno %d)", path,
+                     (long long)st.st_size, (long long)(off + len), tr, tr ? errno : 0);
+        } else {
+            shim_log("mmap %s len %zu size %lld", path, len, sr == 0 ? (long long)st.st_size : -1LL);
+        }
+    }
+    return mmap(addr, len, prot, flags, fd, off);
+}
+SHIM_INTERPOSE(shim_mmap, mmap)
+static int shim_ftruncate(int fd, off_t len) {
+    int r = ftruncate(fd, len);
+    if (r) { char path[PATH_MAX] = "?"; fcntl(fd, F_GETPATH, path);
+             shim_log("ftruncate %s %lld -> %d errno %d", path, (long long)len, r, errno); }
+    return r;
+}
+SHIM_INTERPOSE(shim_ftruncate, ftruncate)
 
 static IMP g_orig_resource_path;
 static id bundle_resource_path(id self, SEL _cmd) {
