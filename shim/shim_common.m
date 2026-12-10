@@ -348,3 +348,42 @@ __attribute__((constructor)) static void rbxport_hook_bundle(void) {
     m = class_getInstanceMethod([NSBundle class], @selector(resourceURL));
     if (m) g_orig_resource_url = method_setImplementation(m, (IMP)bundle_resource_url);
 }
+
+// ---- AppKit messages sent to UIKit objects ----
+// Studio treats Qt's native views/windows as NSView/NSWindow (e.g. -setTitlebarAppearsTransparent:).
+// On iOS they are UIView/UIWindow subclasses: an AppKit-only selector raises "unrecognized
+// selector". For UIResponder subclasses, answer such messages with 0/nil and log each one once.
+// respondsToSelector: is untouched, so UIKit's optional-method checks still see the truth.
+static IMP g_orig_msig;
+static id responder_msig(id self, SEL _cmd, SEL sel) {
+    id sig = ((id (*)(id, SEL, SEL))g_orig_msig)(self, _cmd, sel);
+    if (sig) return sig;
+    return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+static void responder_forward(id self, SEL _cmd, NSInvocation *inv) {
+    static NSMutableSet *seen; static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSMutableSet new]; });
+    NSString *key = [NSString stringWithFormat:@"%s %s", class_getName(object_getClass(self)), sel_getName(inv.selector)];
+    BOOL first;
+    @synchronized (seen) { first = ![seen containsObject:key]; if (first) [seen addObject:key]; }
+    if (first) shim_log("stub msg -[%s] (AppKit on UIKit object)", key.UTF8String);
+    NSUInteger len = inv.methodSignature.methodReturnLength;
+    if (len) { void *z = calloc(1, len); [inv setReturnValue:z]; free(z); }
+}
+static bool g_responder_hooked;
+static void hook_responder(void) {
+    if (g_responder_hooked) return;
+    Class r = objc_getClass("UIResponder");
+    if (!r) return;
+    g_responder_hooked = true;
+    Method m = class_getInstanceMethod(r, @selector(methodSignatureForSelector:));
+    g_orig_msig = method_getImplementation(m);
+    class_replaceMethod(r, @selector(methodSignatureForSelector:), (IMP)responder_msig, method_getTypeEncoding(m));
+    m = class_getInstanceMethod(r, @selector(forwardInvocation:));
+    class_replaceMethod(r, @selector(forwardInvocation:), (IMP)responder_forward, method_getTypeEncoding(m));
+}
+static void responder_image_added(const struct mach_header *mh, intptr_t slide) { hook_responder(); }
+__attribute__((constructor)) static void rbxport_hook_responder(void) {
+    hook_responder();
+    if (!g_responder_hooked) _dyld_register_func_for_add_image(responder_image_added);
+}
