@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/qt-ios
-          key: qt-ios-${{ steps.qtprobe.outputs.version }}-${{ steps.qtprobe.outputs.key }}-${{ hashFiles('tools/build_qt_ios.sh') }}
+          key: qt-ios-${{ steps.qtprobe.outputs.version }}-${{ steps.qtprobe.outputs.key }}-${{ hashFiles('tools/build_qt_ios.sh', 'tools/qt_ios_nogl.py') }}
 
       - name: Build Qt for iOS
         if: ${{ !inputs.headless && steps.qtcache.outputs.cache-hit != 'true' }}

@@ -7,6 +7,7 @@ set -euo pipefail
 VER=$1
 PREFIX=$2
 shift 2
+HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${RUNNER_TEMP:-/tmp}/qt-ios-build
 mkdir -p "$WORK"
 cd "$WORK"
@@ -26,6 +27,11 @@ fi
 
 # kIOMasterPortDefault is marked unavailable on iOS in current SDKs; it is MACH_PORT_NULL (0), "default port".
 grep -rl kIOMasterPortDefault src/src | xargs sed -i '' 's/kIOMasterPortDefault/0/g'
+
+# Studio's Qt has no OpenGL; the 5.15 iOS plugin needs patching to build (and present) without it.
+for f in "$@"; do
+  if [ "$f" = "-no-opengl" ]; then python3 "$HERE/qt_ios_nogl.py" src; fi
+done
 
 EXTRA=()
 for f in "$@"; do
