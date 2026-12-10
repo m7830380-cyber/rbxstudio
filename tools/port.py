@@ -625,11 +625,9 @@ def cmd_patch(a):
     failures = []
     for rel in man["machos"]:
         p = app / rel
-        run(["codesign", "--remove-signature", p], check=False, quiet=True)
-        tmp = p.with_name(p.name + ".vt")
-        run(["xcrun", "vtool", "-set-build-version", "ios", IOS_MIN, sdkv, "-replace", "-output", tmp, p])
-        os.replace(tmp, p)
-
+        # install_name_tool first, on the original binary: `codesign --remove-signature` leaves
+        # __LINKEDIT padded in a way install_name_tool refuses. The stale signature is replaced
+        # by ldid in the sign step.
         lc = load_commands(p)
         args = []
         for d in lc["deps"]:
@@ -651,6 +649,14 @@ def cmd_patch(a):
             r = run(["install_name_tool", *args, p], check=False)
             if r.returncode != 0:
                 failures.append({"file": rel, "error": r.stderr.strip()})
+                continue
+        tmp = p.with_name(p.name + ".vt")
+        r = run(["xcrun", "vtool", "-set-build-version", "ios", IOS_MIN, sdkv, "-replace", "-output", tmp, p],
+                check=False)
+        if r.returncode != 0:
+            failures.append({"file": rel, "error": "vtool: " + r.stderr.strip()})
+            continue
+        os.replace(tmp, p)
     (work / "patch.json").write_text(json.dumps({"failures": failures}, indent=1))
     if failures:
         for f in failures:
