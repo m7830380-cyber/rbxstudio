@@ -65,6 +65,17 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_) {
         char tag[8];
         for (int i = 0; i < 29; i++) { snprintf(tag, sizeof tag, "x%d", i); crash_addr(tag, ts->__x[i]); }
         crash_addr("fp", (uintptr_t)__darwin_arm_thread_state64_get_fp(*ts));
+        // Walk the frame-pointer chain of the faulting thread (backtrace() may not get this far).
+        uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(*ts);
+        uintptr_t sp0 = (uintptr_t)__darwin_arm_thread_state64_get_sp(*ts);
+        for (int i = 0; i < 64 && fp && !(fp & 7) && fp >= sp0 && fp < sp0 + (64u << 20); i++) {
+            uintptr_t *f = (uintptr_t *)fp;
+            uintptr_t ret = f[1] & 0x0000000fffffffffull;
+            if (!ret) break;
+            crash_addr("fr", ret);
+            if (f[0] <= fp) break;
+            fp = f[0];
+        }
     }
 #endif
     void *frames[128];
@@ -656,6 +667,32 @@ static id shim_newbuf_bytes(id self, SEL _cmd, const void *b, NSUInteger len, NS
 static id shim_newbuf_nocopy(id self, SEL _cmd, void *b, NSUInteger len, NSUInteger o, id dealloc) {
     return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))g_newbuf_nocopy)(self, _cmd, b, len, fix_res_opts(o), dealloc);
 }
+// Heaps, texture views and size queries validate the pixel format too: keep BC formats away.
+static IMP g_heap_newtex, g_heap_newtex_off, g_heap_sizealign, g_tex_view, g_tex_view5;
+static bool desc_is_bc(id desc) {
+    return !g_dev_has_bc && desc && is_bc_format(((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat")));
+}
+static id shim_heap_newtex(id self, SEL _cmd, id desc) {
+    if (desc_is_bc(desc)) { shim_log("heap newTextureWithDescriptor: BC -> nil"); return nil; }
+    return ((id (*)(id, SEL, id))g_heap_newtex)(self, _cmd, desc);
+}
+static id shim_heap_newtex_off(id self, SEL _cmd, id desc, NSUInteger off) {
+    if (desc_is_bc(desc)) { shim_log("heap newTextureWithDescriptor:offset: BC -> nil"); return nil; }
+    return ((id (*)(id, SEL, id, NSUInteger))g_heap_newtex_off)(self, _cmd, desc, off);
+}
+typedef struct { NSUInteger size, align; } shim_size_align;
+static shim_size_align shim_heap_sizealign(id self, SEL _cmd, id desc) {
+    if (desc_is_bc(desc)) { shim_log("heapTextureSizeAndAlign: BC -> 0"); return (shim_size_align){0, 0}; }
+    return ((shim_size_align (*)(id, SEL, id))g_heap_sizealign)(self, _cmd, desc);
+}
+static id shim_tex_view(id self, SEL _cmd, NSUInteger pf) {
+    if (!g_dev_has_bc && is_bc_format(pf)) { shim_log("newTextureViewWithPixelFormat: BC -> nil"); return nil; }
+    return ((id (*)(id, SEL, NSUInteger))g_tex_view)(self, _cmd, pf);
+}
+static id shim_tex_view5(id self, SEL _cmd, NSUInteger pf, NSUInteger tt, NSRange l, NSRange s) {
+    if (!g_dev_has_bc && is_bc_format(pf)) { shim_log("newTextureViewWithPixelFormat:...: BC -> nil"); return nil; }
+    return ((id (*)(id, SEL, NSUInteger, NSUInteger, NSRange, NSRange))g_tex_view5)(self, _cmd, pf, tt, l, s);
+}
 static id shim_newheap(id self, SEL _cmd, id desc) {
     SEL gsm = sel_registerName("storageMode");
     if (((NSUInteger (*)(id, SEL))objc_msgSend)(desc, gsm) == 1)
@@ -851,6 +888,31 @@ static void patch_device(id dev) {
             add_noop(bc, "didModifyRange:", (IMP)shim_noop_1, "v@:{_NSRange=QQ}");
             g_buftex = swizzle_dev(bc, "newTextureWithDescriptor:offset:bytesPerRow:", (IMP)shim_buftex);
             CFRelease(buf);
+        }
+        if (!g_dev_has_bc) {
+            g_heap_sizealign = swizzle_dev(cls, "heapTextureSizeAndAlignWithDescriptor:", (IMP)shim_heap_sizealign);
+            id hd = [[NSClassFromString(@"MTLHeapDescriptor") alloc] init];
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(hd, sel_registerName("setSize:"), 1u << 16);
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(hd, sel_registerName("setStorageMode:"), 2);
+            void *heap = hd ? ((void *(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newHeapWithDescriptor:"), hd) : NULL;
+            if (heap) {
+                Class hc = object_getClass((__bridge id)heap);
+                g_heap_newtex = swizzle_dev(hc, "newTextureWithDescriptor:", (IMP)shim_heap_newtex);
+                g_heap_newtex_off = swizzle_dev(hc, "newTextureWithDescriptor:offset:", (IMP)shim_heap_newtex_off);
+                shim_log("heap %s: BC textures -> nil", class_getName(hc));
+                CFRelease(heap);
+            }
+            id td = ((id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
+                NSClassFromString(@"MTLTextureDescriptor"),
+                sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, 4, 4, NO);
+            void *tex = td ? ((void *(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), td) : NULL;
+            if (tex) {
+                Class tc = object_getClass((__bridge id)tex);
+                g_tex_view = swizzle_dev(tc, "newTextureViewWithPixelFormat:", (IMP)shim_tex_view);
+                g_tex_view5 = swizzle_dev(tc, "newTextureViewWithPixelFormat:textureType:levels:slices:", (IMP)shim_tex_view5);
+                shim_log("texture %s: BC views -> nil", class_getName(tc));
+                CFRelease(tex);
+            }
         }
         void *q = ((void *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
         id cb = q ? ((id (*)(id, SEL))objc_msgSend)((__bridge id)q, sel_registerName("commandBuffer")) : nil;
