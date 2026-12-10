@@ -649,3 +649,53 @@ __attribute__((ns_returns_retained)) static NSArray *shim_MTLCopyAllDevices(void
 }
 SHIM_INTERPOSE(shim_MTLCreateSystemDefaultDevice, MTLCreateSystemDefaultDevice);
 SHIM_INTERPOSE(shim_MTLCopyAllDevices, MTLCopyAllDevices);
+
+// ---- Carbon Text Input Sources (keyboard layout) ----
+// Studio copies the current layout's 'uchr' data (CFDataCreateCopy on the property) and translates
+// key codes with UCKeyTranslate. iOS has neither; hand back an empty layout and an identity-free
+// translator (no characters), which Studio treats like a layout without a mapping for the key.
+long shim_TISCopyCurrentKeyboardLayoutInputSource(void) __asm__("_TISCopyCurrentKeyboardLayoutInputSource");
+long shim_TISCopyCurrentKeyboardLayoutInputSource(void) {
+    return (long)CFBridgingRetain(@{ @"TISPropertyInputSourceID": @"com.apple.keylayout.US" });
+}
+long shim_TISCopyCurrentKeyboardInputSource(void) __asm__("_TISCopyCurrentKeyboardInputSource");
+long shim_TISCopyCurrentKeyboardInputSource(void) { return shim_TISCopyCurrentKeyboardLayoutInputSource(); }
+long shim_TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) __asm__("_TISCopyCurrentASCIICapableKeyboardLayoutInputSource");
+long shim_TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) { return shim_TISCopyCurrentKeyboardLayoutInputSource(); }
+const void *shim_TISGetInputSourceProperty(const void *src, CFStringRef key) __asm__("_TISGetInputSourceProperty");
+const void *shim_TISGetInputSourceProperty(const void *src, CFStringRef key) {
+    static CFDataRef empty;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ empty = CFDataCreate(NULL, NULL, 0); });
+    if (src && key && CFGetTypeID(src) == CFDictionaryGetTypeID()) {
+        const void *v = CFDictionaryGetValue((CFDictionaryRef)src, key);
+        if (v) return v;
+    }
+    SHIM_ONCE("TISGetInputSourceProperty -> empty data");
+    return empty;
+}
+int shim_UCKeyTranslate(const void *layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd,
+                        uint32_t opts, uint32_t *dead, unsigned long max, unsigned long *len, uint16_t *out)
+    __asm__("_UCKeyTranslate");
+int shim_UCKeyTranslate(const void *layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd,
+                        uint32_t opts, uint32_t *dead, unsigned long max, unsigned long *len, uint16_t *out) {
+    if (dead) *dead = 0;
+    if (len) *len = 0;
+    return 0;
+}
+
+// ---- -[NSView displayLinkWithTarget:selector:] (macOS 14) -> CADisplayLink ----
+static id view_display_link(id self, SEL _cmd, id target, SEL action) {
+    return ((id (*)(Class, SEL, id, SEL))objc_msgSend)(objc_getClass("CADisplayLink"),
+                                                      sel_registerName("displayLinkWithTarget:selector:"), target, action);
+}
+static void display_link_image_added(const struct mach_header *mh, intptr_t slide) {
+    static bool done;
+    Class v = objc_getClass("UIView");
+    if (done || !v || !objc_getClass("CADisplayLink")) return;
+    done = true;
+    class_addMethod(v, sel_registerName("displayLinkWithTarget:selector:"), (IMP)view_display_link, "@@:@:");
+}
+__attribute__((constructor)) static void rbxport_hook_display_link(void) {
+    _dyld_register_func_for_add_image(display_link_image_added);
+}
