@@ -442,14 +442,20 @@ static bool from_core(const void *ra) {
     return (uintptr_t)ra >= g_core_lo && (uintptr_t)ra < g_core_hi;
 }
 static const char kHostedLayer = 0;
+// superclass of the RbxHosting_ class in self's chain (KVO may subclass it again)
+static Class hosting_super(id self) {
+    for (Class c = object_getClass(self); c; c = class_getSuperclass(c))
+        if (strncmp(class_getName(c), "RbxHosting_", 11) == 0) return class_getSuperclass(c);
+    return class_getSuperclass(object_getClass(self));
+}
 static id hosted_layer(id self, SEL _cmd) {
     id hosted = objc_getAssociatedObject(self, &kHostedLayer);
-    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    struct objc_super sup = { self, hosting_super(self) };
     if (hosted && from_core(__builtin_return_address(0))) return hosted;
     return ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
 }
 static void hosted_layout(id self, SEL _cmd) {
-    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    struct objc_super sup = { self, hosting_super(self) };
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
     id hosted = objc_getAssociatedObject(self, &kHostedLayer);
     if (hosted) {
@@ -467,7 +473,8 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
     ((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addSublayer:"), layer);
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
     ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), b);
-    if (strncmp(class_getName(cls), "RbxHosting_", 11) == 0) return;
+    for (Class c = cls; c; c = class_getSuperclass(c))
+        if (strncmp(class_getName(c), "RbxHosting_", 11) == 0) return;
     char name[256]; snprintf(name, sizeof name, "RbxHosting_%s", class_getName(cls));
     Class sub = objc_getClass(name);
     if (!sub) {
@@ -529,13 +536,44 @@ static id shim_newtex(id self, SEL _cmd, id desc) {
     }
     return ((id (*)(id, SEL, id))g_newtex_orig)(self, _cmd, desc);
 }
+// Studio's shader pack holds macOS metallibs (header platform 0x8001). Clear the macOS bit so iOS
+// Metal accepts the container; the AIR inside is compiled by the device's GPU compiler.
+static IMP g_newlib_orig;
+static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
+    const void *p = NULL; size_t n = 0;
+    dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
+    id r;
+    if (n >= 8 && memcmp(p, "MTLB", 4) == 0 && (((const uint8_t *)p)[5] & 0x80)) {
+        void *copy = malloc(n);
+        memcpy(copy, p, n);
+        ((uint8_t *)copy)[5] &= 0x7f;
+        dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+        r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
+        static int logged;
+        if (logged++ < 3)
+            shim_log("newLibraryWithData: macOS metallib (%zu bytes) retargeted -> %s%s", n, r ? "ok" : "FAILED ",
+                     (!r && err && *err) ? (*err).localizedDescription.UTF8String : "");
+    } else {
+        r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, data, err);
+    }
+    (void)map;
+    return r;
+}
 static void patch_device(id dev) {
     if (!dev) return;
-    SEL bcq = sel_registerName("supportsBCTextureCompression");
-    if ([dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq)) return;
     @synchronized ([NSObject class]) {
-        if (g_newtex_orig) return;
         Class cls = object_getClass(dev);
+        if (!g_newlib_orig) {
+            SEL ls = sel_registerName("newLibraryWithData:error:");
+            Method lm = class_getInstanceMethod(cls, ls);
+            if (lm) {
+                g_newlib_orig = method_getImplementation(lm);
+                class_replaceMethod(cls, ls, (IMP)shim_newlib, method_getTypeEncoding(lm));
+            }
+        }
+        SEL bcq = sel_registerName("supportsBCTextureCompression");
+        if ([dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq)) return;
+        if (g_newtex_orig) return;
         SEL s = sel_registerName("newTextureWithDescriptor:");
         Method m = class_getInstanceMethod(cls, s);
         if (!m) return;
