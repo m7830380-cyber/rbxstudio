@@ -347,6 +347,23 @@ def runtime_exports(install_name: str) -> set | None:
             r = subprocess.run(["nm", "-gUj", str(f)], capture_output=True, text=True)
         if r.returncode == 0:
             res = {x.strip() for x in r.stdout.splitlines() if x.strip() and not x.endswith(":")}
+    _RT_CACHE[install_name] = res  # set before recursing so re-export cycles terminate
+    if res is not None:
+        # nm lists only what the binary defines itself; add what it re-exports (libc++ re-exports
+        # libc++abi's operator new / __cxa_*, libSystem its libsystem_* parts, umbrellas their subs).
+        r = subprocess.run(["otool", "-l", "-arch", "arm64", str(f)], capture_output=True, text=True)
+        if r.returncode != 0:
+            r = subprocess.run(["otool", "-l", str(f)], capture_output=True, text=True)
+        lines = r.stdout.splitlines()
+        for i, ln in enumerate(lines):
+            if ln.strip() == "cmd LC_REEXPORT_DYLIB":
+                for nl in lines[i + 1:i + 4]:
+                    nl = nl.strip()
+                    if nl.startswith("name "):
+                        sub = runtime_exports(nl[5:].split(" (offset")[0].strip())
+                        if sub:
+                            res |= sub
+                        break
     if res is None:
         log(f"runtime: no binary for {install_name} under {root}; trusting the SDK")
     _RT_CACHE[install_name] = res
