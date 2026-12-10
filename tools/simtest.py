@@ -211,8 +211,6 @@ def disasm_crash(app: Path, out: Path):
     seen, want = set(), []
     for m in re.finditer(r"(?:(\w+)=0x[0-9a-f]+ )?(\S+)\+0x([0-9a-f]+)", log):
         want.append((m.group(1) or "", m.group(2), int(m.group(3), 16)))
-    for m in re.finditer(r"\d+\s+(\S+)\s+0x[0-9a-f]+ \S+ \+ (\d+)", log):
-        want.append(("bt", m.group(1), int(m.group(2))))
     images = {f.name: f for f in app.rglob("*") if f.is_file() and not f.is_symlink()}
     lines = []
     for tag, img, off in want:
@@ -230,6 +228,14 @@ def disasm_crash(app: Path, out: Path):
         body = [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
         lines += [("=> " if l.strip().startswith(f"{va:x}:") else "   ") + l for l in body] or [r.stderr[-500:]]
         lines.append("")
+    # Allocator definitions in Studio's image (operator new/delete overrides, custom mallocs).
+    core = app / "RobloxStudioCore"
+    if core.exists():
+        syms = sh(["nm", "-m", core]).stdout
+        pat = re.compile(r"__Zn[wa]m|__Zd[la]Pv|\b_(malloc|free|realloc|calloc|posix_memalign|malloc_size)\b"
+                         r"|mi_malloc|mi_free|je_malloc|tc_malloc|rpmalloc|snmalloc")
+        hits = [l for l in syms.splitlines() if pat.search(l)]
+        lines += ["### allocator symbols in RobloxStudioCore", *hits[:200]]
     (out / "disasm.txt").write_text("\n".join(lines) + "\n")
 
 

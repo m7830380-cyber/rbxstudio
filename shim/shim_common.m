@@ -69,8 +69,7 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_) {
 #endif
     void *frames[128];
     int count = backtrace(frames, 128);
-    if (g_logfd >= 0) backtrace_symbols_fd(frames, count, g_logfd);
-    if (g_logfd != STDERR_FILENO) backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    for (int i = 0; i < count; i++) crash_addr("bt", (uintptr_t)frames[i]);
     signal(sig, SIG_DFL);
     raise(sig);
 }

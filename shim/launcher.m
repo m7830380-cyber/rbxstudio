@@ -58,6 +58,29 @@ static void *load(NSString *path) {
     return h;
 }
 
+#include <malloc/malloc.h>
+// Which image each allocator entry point resolves to, globally and from Studio's own image.
+// On macOS Studio is the main executable, so its weak operator new/delete override every image's;
+// as a dlopened dylib that coalescing may differ, and mixed allocators corrupt the heap.
+static void report_allocators(void *core) {
+    static const char *names[] = { "_Znwm", "_ZdlPv", "_Znam", "_ZdaPv", "_ZnwmRKSt9nothrow_t",
+                                   "_ZnwmSt11align_val_t", "malloc", "free", "realloc", "calloc" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        void *g = dlsym(RTLD_DEFAULT, names[i]), *c = dlsym(core, names[i]);
+        Dl_info dg = {0}, dc = {0};
+        if (g) dladdr(g, &dg);
+        if (c) dladdr(c, &dc);
+        say("alloc %s: global=%p (%s) core=%p (%s)", names[i], g, dg.dli_fname ? dg.dli_fname : "-",
+            c, dc.dli_fname ? dc.dli_fname : "-");
+    }
+    vm_address_t *zones = NULL; unsigned nz = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &nz) == KERN_SUCCESS)
+        for (unsigned i = 0; i < nz; i++) {
+            malloc_zone_t *z = (malloc_zone_t *)zones[i];
+            say("malloc zone %u: %s", i, z && z->zone_name ? z->zone_name : "?");
+        }
+}
+
 static int studio_main(int argc, char **argv) {
     say("launcher: entering Studio main (argc=%d)", argc);
     int r = g_entry(argc, argv, environ, g_apple);
@@ -79,7 +102,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
             return 70;
         }
         qios = load([dir stringByAppendingPathComponent:@"Frameworks/libqios.dylib"]);
-        load([dir stringByAppendingPathComponent:@"RobloxStudioCore"]);
+        void *core = load([dir stringByAppendingPathComponent:@"RobloxStudioCore"]);
+        report_allocators(core);
 
         const struct mach_header *hdr = NULL;
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
