@@ -953,12 +953,17 @@ def cmd_uikit(a):
     os.replace(exe, core)
     entry = exe_to_dylib(core, f"@executable_path/{CORE}")
     info["entryoff"] = entry
+    # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
+    # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
+    # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).
+    mimalloc = sorted(str(f) for f in app.rglob("*mimalloc*") if f.is_file() and is_macho(f))
+    info["mimalloc"] = [os.path.relpath(f, app) for f in mimalloc]
     run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
          "-fobjc-arc", "-O1", "-framework", "Foundation", "-Wl,-rpath,@executable_path/Frameworks",
          "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m",
          # Linked (not dlopened) so RbxShimCore loads at launch: dyld only honours __interpose
          # tuples from launch-time images.
-         "-F", app / "Frameworks", "-framework", "RbxShimCore", "-o", exe])
+         "-F", app / "Frameworks", "-framework", "RbxShimCore", *mimalloc, "-o", exe])
 
     plist = plistlib.loads((app / "Info.plist").read_bytes())
     plist.update({"RbxEntryOffset": entry, "QtRunLoopIntegrationStackSize": QT_USER_STACK})
@@ -970,7 +975,8 @@ def cmd_uikit(a):
     (work / "qios.json").write_text(json.dumps(info, indent=1))
     log(f"uikit: libqios.dylib linked in pass {info['pass']} ({len(info['undefined_strict'])} symbols missing "
         f"from Studio's Qt, {len(info.get('stubbed', []))} stubbed), QPA mismatch "
-        f"{len(info['qpa_mac_only'])}/{len(info['qpa_ios_only'])}, Studio entry at 0x{entry:x}")
+        f"{len(info['qpa_mac_only'])}/{len(info['qpa_ios_only'])}, Studio entry at 0x{entry:x}, "
+        f"launcher links {info['mimalloc'] or 'no mimalloc (not found)'}")
 
 
 # ---------------------------------------------------------------------------------------------
