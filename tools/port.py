@@ -155,9 +155,56 @@ def imports(p: Path):
     return res
 
 
+def export_trie(p: Path) -> set:
+    """Names in the dyld export trie (what dyld actually binds against). Some bundled dylibs
+    (Qtitan) are stripped so their symtab has no exports and `nm -gU` sees nothing."""
+    d = Path(p).read_bytes()
+    magic, _, _, _, ncmds, _, _ = struct.unpack_from("<7I", d, 0)
+    if magic != 0xFEEDFACF:
+        return set()
+    off, trie = 32, None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<2I", d, off)
+        if cmd in (0x22, 0x80000022):                       # LC_DYLD_INFO(_ONLY)
+            eo, es = struct.unpack_from("<2I", d, off + 40)
+            trie = (eo, es)
+        elif cmd == 0x80000033:                             # LC_DYLD_EXPORTS_TRIE
+            trie = struct.unpack_from("<2I", d, off + 8)
+        off += size
+    if not trie or not trie[1]:
+        return set()
+    t = d[trie[0]:trie[0] + trie[1]]
+
+    def uleb(i):
+        r = s = 0
+        while True:
+            b = t[i]; i += 1
+            r |= (b & 0x7F) << s; s += 7
+            if b < 0x80:
+                return r, i
+
+    out, stack, seen = set(), [(0, b"")], set()
+    while stack:
+        node, pre = stack.pop()
+        if node in seen or node >= len(t):
+            continue
+        seen.add(node)
+        ts, i = uleb(node)
+        if ts:
+            out.add(pre.decode("latin1"))
+        i += ts
+        n = t[i]; i += 1
+        for _ in range(n):
+            e = t.index(b"\0", i)
+            lab = t[i:e]; i = e + 1
+            child, i = uleb(i)
+            stack.append((child, pre + lab))
+    return out
+
+
 def exports_of_file(p: Path) -> set:
     r = run(["nm", "-gUj", p], check=False, quiet=True)
-    return set(r.stdout.split())
+    return set(r.stdout.split()) | export_trie(p)
 
 
 # ---------------------------------------------------------------------------------------------
