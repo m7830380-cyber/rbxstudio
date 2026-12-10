@@ -691,6 +691,61 @@ static IMP swizzle_dev(Class cls, const char *sel, IMP repl) {
 // Metal accepts the container; the AIR inside is compiled by the device's GPU compiler.
 static IMP g_newlib_orig;
 static bool g_metal_sim;
+// The AIR bitcode inside each metallib carries an LLVM target triple ("air64-apple-macosx10.11.0"),
+// written as an unabbreviated MODULE_CODE_TRIPLE record: one vbr6 per character. iOS Metal refuses
+// pipelines whose functions target another OS, so rewrite the characters in place to an iOS triple
+// of the same length (bitstream layout unchanged).
+static unsigned bc_get(const uint8_t *b, size_t bit, int n) {
+    unsigned v = 0;
+    for (int i = 0; i < n; i++, bit++) v |= ((b[bit >> 3] >> (bit & 7)) & 1u) << i;
+    return v;
+}
+static void bc_put(uint8_t *b, size_t bit, int n, unsigned v) {
+    for (int i = 0; i < n; i++, bit++) {
+        if ((v >> i) & 1) b[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+        else b[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
+    }
+}
+static int bc_char(const uint8_t *b, size_t bit) { // one vbr6-encoded char (>= 32 -> two chunks), or -1
+    unsigned lo = bc_get(b, bit, 6), hi = bc_get(b, bit + 6, 6);
+    if (!(lo & 32) || (hi & 32)) return -1;
+    return (int)((lo & 31) | (hi << 5));
+}
+static int retarget_triples(uint8_t *m, size_t n, bool sim) {
+    static const char pfx[] = "air64-apple-macosx";
+    const size_t pl = sizeof(pfx) - 1;
+    int done = 0;
+    for (size_t i = 0; i + 4 <= n; i++) {
+        if (memcmp(m + i, "BC\xc0\xde", 4)) continue;
+        const uint8_t *bc = m + i;
+        size_t avail = n - i, limit = (avail < 16384 ? avail : 16384) * 8;
+        for (size_t bit = 32; bit + (pl + 1) * 12 + 6 < limit; bit++) {
+            size_t k = 0;
+            for (; k < pl; k++) if (bc_char(bc, bit + k * 12) != pfx[k]) break;
+            if (k < pl) continue;
+            unsigned len = bc_get(bc, bit - 6, 6); // numops (single vbr6 chunk for < 32)
+            if (len < pl || len >= 32 || bit + len * 12 > limit) break;
+            char ios[40];
+            const char *suf = sim ? "-simulator" : "";
+            int fill = (int)len - 15 - (int)strlen(suf);
+            if (fill < 0) break;
+            char ver[32] = "";
+            if (fill >= 2) { strcpy(ver, "16"); for (int f = 2; f < fill; f++) strcat(ver, f == 2 ? "." : "0"); }
+            else if (fill == 1) strcpy(ver, "9");
+            snprintf(ios, sizeof ios, "air64-apple-ios%s%s", ver, suf);
+            if (strlen(ios) != len) break;
+            for (unsigned c = 0; c < len; c++) {
+                bc_put((uint8_t *)bc, bit + c * 12, 6, ((unsigned)ios[c] & 31) | 32);
+                bc_put((uint8_t *)bc, bit + c * 12 + 6, 6, (unsigned)ios[c] >> 5);
+            }
+            static int logged;
+            if (logged++ < 2) shim_log("metallib: AIR triple -> %s", ios);
+            done++;
+            break;
+        }
+    }
+    return done;
+}
 static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     const void *p = NULL; size_t n = 0;
     dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
@@ -708,6 +763,7 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
         // Header byte 11 is the target OS (0 = unspecified in Studio's pack). The simulator's
         // Metal refuses pipelines from libraries not marked as simulator (0x87) builds.
         if (g_metal_sim && n > 16) ((uint8_t *)copy)[11] = 0x87;
+        retarget_triples(copy, n, g_metal_sim);
         dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
         r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
         static int logged;
