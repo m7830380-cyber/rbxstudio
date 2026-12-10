@@ -24,6 +24,9 @@ if grep -q bitcode src/mkspecs/common/uikit.conf; then
   exit 1
 fi
 
+# kIOMasterPortDefault is marked unavailable on iOS in current SDKs; it is MACH_PORT_NULL (0), "default port".
+grep -rl kIOMasterPortDefault src/src | xargs sed -i '' 's/kIOMasterPortDefault/0/g'
+
 EXTRA=()
 for f in "$@"; do
   if [ "$f" = "-feature-vulkan" ]; then
