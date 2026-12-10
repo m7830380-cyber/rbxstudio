@@ -229,6 +229,24 @@ static int shim_NSGetExecutablePath(char *buf, uint32_t *bufsize) {
 }
 SHIM_INTERPOSE(shim_NSGetExecutablePath, _NSGetExecutablePath)
 
+// QCoreApplication::applicationFilePath() on Darwin is CFBundleCopyExecutableURL(main bundle), and
+// Studio builds paths such as applicationDirPath()/../Resources/ssl/cacert.pem from it. Answer
+// QtCore and Studio with the same <app>/Studio/bin/<name> as _NSGetExecutablePath. Qt keeps the
+// path only if that file exists, so the IPA has a placeholder file there (see port.py).
+static CFURLRef shim_CFBundleCopyExecutableURL(CFBundleRef b) {
+    CFURLRef u = CFBundleCopyExecutableURL(b);
+    const void *ra = __builtin_return_address(0);
+    if (!u || b != CFBundleGetMainBundle() || !(caller_is_studio(ra) || image_ends(ra, "/QtCore"))) return u;
+    CFURLRef dir = CFURLCreateCopyDeletingLastPathComponent(NULL, u);
+    CFStringRef name = CFURLCopyLastPathComponent(u);
+    CFURLRef studio = CFURLCreateCopyAppendingPathComponent(NULL, dir, CFSTR("Studio"), true);
+    CFURLRef bin = CFURLCreateCopyAppendingPathComponent(NULL, studio, CFSTR("bin"), true);
+    CFURLRef out = CFURLCreateCopyAppendingPathComponent(NULL, bin, name, false);
+    CFRelease(dir); CFRelease(name); CFRelease(studio); CFRelease(bin); CFRelease(u);
+    return out;
+}
+SHIM_INTERPOSE(shim_CFBundleCopyExecutableURL, CFBundleCopyExecutableURL)
+
 // Log lookups of Studio's settings files so a missing one shows the path it was looked for at.
 #include <sys/stat.h>
 static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem")); }

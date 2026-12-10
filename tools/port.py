@@ -403,7 +403,9 @@ def cmd_prepare(a):
     # Resources (or MacOS) directory would make iOS read the app as an old-style macOS bundle.
     copy_tree_contents(contents / "Resources", app / "Studio" / "Resources")
     (app / "Studio" / "bin").mkdir()
-    (app / "Studio" / "bin" / "README").write_text("Studio reports its executable here; see shim_common.m\n")
+    # Placeholder for the reported executable: Qt's applicationFilePath() keeps the path only if the
+    # file exists. Plain text, so codesign does not treat it as code.
+    (app / "Studio" / "bin" / Path(APP).stem).write_text("Studio reports its executable here; see shim_common.m\n")
     # AppSettings.xml is written by the Mac installer, not shipped in the package. Studio throws
     # "'AppSettings.xml' not found" without it; put one next to the reported executable and in
     # Resources (whichever it reads), reusing the package's copy if there is one.
