@@ -1,0 +1,110 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Studio version (version-xxxxxxxxxxxxxxxx). Blank = current for the channel"
+        required: false
+        default: ""
+      channel:
+        description: "Deploy channel. Blank = LIVE"
+        required: false
+        default: ""
+      keep_cocoa:
+        description: "Keep libqcocoa / libqmacstyle in the bundle (for analysis)"
+        type: boolean
+        default: false
+      strict:
+        description: "Fail the build if verify finds unresolved imports"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15          # Apple silicon, Xcode with the iPhoneOS SDK
+    timeout-minutes: 90
+    steps:
+      - name: Refuse to run in a public repository
+        if: ${{ !github.event.repository.private }}
+        run: |
+          echo "::error::This workflow redistributes Roblox binaries as build artifacts. Run it only in a private repository."
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Resolve Studio version
+        id: ver
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_CHANNEL: ${{ inputs.channel }}
+        run: |
+          v=$(tools/fetch_studio.sh resolve "$IN_CHANNEL" "$IN_VERSION")
+          echo "Studio $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Studio zip
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: build/studio.zip
+          key: studio-mac-${{ steps.ver.outputs.version }}
+
+      - name: Download Studio
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          IN_CHANNEL: ${{ inputs.channel }}
+        run: |
+          mkdir -p build
+          tools/fetch_studio.sh download "${{ steps.ver.outputs.version }}" build/studio.zip "$IN_CHANNEL"
+
+      - name: Port
+        env:
+          KEEP_COCOA: ${{ inputs.keep_cocoa }}
+          STRICT: ${{ inputs.strict }}
+        run: |
+          flags=()
+          [ "$KEEP_COCOA" = true ] && flags+=(--keep-cocoa)
+          [ "$STRICT" = true ] && flags+=(--strict)
+          xcodebuild -version
+          python3 tools/port.py all --zip build/studio.zip --work build/work \
+            --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          [ -f build/work/report.md ] && cat build/work/report.md >> "$GITHUB_STEP_SUMMARY" || echo "no report" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ steps.ver.outputs.version }}
+          path: |
+            build/work/report.json
+            build/work/report.md
+            build/work/verify.json
+            build/work/patch.json
+            build/work/manifest.json
+            build/work/shims/src/
+            build/work/shims/*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload tipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: RobloxStudio-${{ steps.ver.outputs.version }}
+          path: build/*.tipa
+          compression-level: 0
+          retention-days: 3

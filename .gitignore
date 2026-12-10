@@ -1,0 +1,6 @@
+build/
+*.ipa
+*.tipa
+*.zip
+*.app/
+__pycache__/
