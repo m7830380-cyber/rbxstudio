@@ -695,7 +695,13 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     const void *p = NULL; size_t n = 0;
     dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
     id r;
-    if (n >= 8 && memcmp(p, "MTLB", 4) == 0 && (((const uint8_t *)p)[5] & 0x80)) {
+    bool mtlb = n > 16 && memcmp(p, "MTLB", 4) == 0;
+    if (mtlb && !(((const uint8_t *)p)[5] & 0x80)) {
+        static int nl;
+        const uint8_t *h = p;
+        if (nl++ < 8) shim_log("newLibraryWithData: non-macOS metallib (%zu bytes) hdr %02x%02x %02x%02x os %02x", n, h[4], h[5], h[6], h[7], h[11]);
+    }
+    if (mtlb && ((((const uint8_t *)p)[5] & 0x80) || (g_metal_sim && ((const uint8_t *)p)[11] != 0x87))) {
         void *copy = malloc(n);
         memcpy(copy, p, n);
         ((uint8_t *)copy)[5] &= 0x7f;
@@ -712,6 +718,29 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
         r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, data, err);
     }
     (void)map;
+    return r;
+}
+// Diagnostics: which pipelines fail and which libraries are compiled from source at runtime.
+static IMP g_newrps, g_newlibsrc;
+static id shim_newrps(id self, SEL _cmd, id desc, NSError **err) {
+    id r = ((id (*)(id, SEL, id, NSError **))g_newrps)(self, _cmd, desc, err);
+    if (!r) {
+        id vf = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("vertexFunction"));
+        id ff = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("fragmentFunction"));
+        id vn = vf ? ((id (*)(id, SEL))objc_msgSend)(vf, sel_registerName("name")) : nil;
+        id fn = ff ? ((id (*)(id, SEL))objc_msgSend)(ff, sel_registerName("name")) : nil;
+        shim_log("render pipeline FAILED vs=%s (%s) fs=%s (%s): %s", vn ? [vn UTF8String] : "-", vf ? class_getName(object_getClass(vf)) : "",
+                 fn ? [fn UTF8String] : "-", ff ? class_getName(object_getClass(ff)) : "",
+                 (err && *err) ? [[*err localizedDescription] UTF8String] : "");
+    }
+    return r;
+}
+static id shim_newlibsrc(id self, SEL _cmd, NSString *src, id opts, NSError **err) {
+    id r = ((id (*)(id, SEL, id, id, NSError **))g_newlibsrc)(self, _cmd, src, opts, err);
+    static int n;
+    if (n++ < 10)
+        shim_log("newLibraryWithSource (%lu chars) -> %s %s | %.300s", (unsigned long)src.length, r ? "ok" : "FAILED",
+                 (!r && err && *err) ? [[*err localizedDescription] UTF8String] : "", src.UTF8String);
     return r;
 }
 // Diagnostics: Studio's main thread waits for GPU frame completions; log whether they happen.
@@ -748,6 +777,8 @@ static void patch_device(id dev) {
             }
         }
         if (g_newtex_orig) return;
+        g_newrps = swizzle_dev(cls, "newRenderPipelineStateWithDescriptor:error:", (IMP)shim_newrps);
+        g_newlibsrc = swizzle_dev(cls, "newLibraryWithSource:options:error:", (IMP)shim_newlibsrc);
         SEL bcq = sel_registerName("supportsBCTextureCompression");
         g_dev_has_bc = [dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq);
         g_newtex_orig = swizzle_dev(cls, "newTextureWithDescriptor:", (IMP)shim_newtex);

@@ -143,7 +143,9 @@ def main():
         return finish()
 
     env = dict(os.environ)
-    child = {"RBXPORT_LOG": str(out / "port.log"), "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1"}
+    child = {"RBXPORT_LOG": str(out / "port.log"), "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
+             # Metal API validation, logging instead of asserting: names the misuse behind GPU aborts.
+             "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "nslog"}
     for kv in a.env.split():
         k, _, v = kv.partition("=")
         child[k] = v
