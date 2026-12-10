@@ -626,6 +626,9 @@ def cmd_shims(a):
     (sdir / "src" / "RbxShimCore.m").write_text(src)
     shutil.copy2(REPO / "shim" / "shim_common.m", sdir / "src")
     shutil.copy2(REPO / "shim" / "shim_common.h", sdir / "src")
+    cxx_obj = sdir / "src" / "shim_cxx.o"
+    run(["xcrun", "--sdk", "iphoneos", "clang++", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
+         "-c", "-O1", "-std=c++17", REPO / "shim" / "shim_cxx.cpp", "-o", cxx_obj])
 
     cc = ["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
           "-dynamiclib", "-fobjc-arc", "-O1", "-Wno-incompatible-library-redeclaration",
@@ -637,7 +640,7 @@ def cmd_shims(a):
     core.mkdir(parents=True, exist_ok=True)
     run(cc + ["-install_name", "@rpath/RbxShimCore.framework/RbxShimCore", "-framework", "Foundation",
               "-I", sdir / "src", sdir / "src" / "shim_common.m", sdir / "src" / "RbxShimCore.m",
-              "-o", core / "RbxShimCore"])
+              cxx_obj, "-lc++", "-o", core / "RbxShimCore"])
     (core / "Info.plist").write_bytes(framework_plist("RbxShimCore"))
 
     (sdir / "src" / "empty.c").write_text("// re-export only\n")
