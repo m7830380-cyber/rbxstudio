@@ -913,6 +913,39 @@ def patch_crash_reporter(p: Path, text_vm: int) -> dict:
     return {"slot": glob - text_vm, "store": hex(vm(store)), "branch": hex(vm(cbz)), "to": hex(target)}
 
 
+def patch_dxt_cap(p: Path) -> dict:
+    """The Metal device setup sets caps.DXT = 1 unconditionally (every Mac GPU has BC), then probes
+    a BC1 texture (mov w2,#0x82 = MTLPixelFormatBC1_RGBA) into the next byte. iOS GPUs without BC
+    then get BC textures that cannot be created -> 'OutOfMemoryGraphics'. Drop the constant store
+    and store the probe result as a halfword over both bytes (DXT = probe, next byte = 0)."""
+    d = bytearray(p.read_bytes())
+    text = next(s for s in macho_sections(d) if s[:2] == ("__TEXT", "__text"))
+    t0, t1 = text[4], text[4] + text[3]
+    ins = lambda fo: struct.unpack_from("<I", d, fo)[0]
+    is_strb_sp_w8 = lambda w: w & 0xFFC003FF == 0x390003E8
+    hits = []
+    j = d.find(struct.pack("<I", 0x52801042), t0, t1)              # mov w2, #0x82
+    while j >= 0:
+        if j % 4 == 0:
+            for fo in range(j, min(t1, j + 0x100), 4):
+                w = ins(fo)
+                if is_strb_sp_w8(w) and ins(fo - 4) == 0x1A9F07E8:   # cset w8, ne; strb w8,[sp,#k]
+                    k = (w >> 10) & 0xFFF
+                    for bo in range(j, max(t0, j - 0x100), -4):
+                        if ins(bo) == 0x390003E8 | ((k - 1) << 10):
+                            hits.append((bo, fo, k))
+                            break
+                    break
+        j = d.find(struct.pack("<I", 0x52801042), j + 1, t1)
+    if len(hits) != 1 or hits[0][2] % 2 != 1:
+        return {"error": f"{len(hits)} DXT probe sites"}
+    bo, fo, k = hits[0]
+    struct.pack_into("<I", d, bo, 0xD503201F)                      # nop (caps.DXT = 1)
+    struct.pack_into("<I", d, fo, 0x790003E8 | (((k - 1) // 2) << 10))  # strh w8, [sp, #k-1]
+    p.write_bytes(bytes(d))
+    return {"const_store": hex(text[2] + bo - t0), "probe_store": hex(text[2] + fo - t0)}
+
+
 def prl_libs(prl: Path, qt: Path) -> list[str]:
     if not prl.exists():
         return []
@@ -1089,6 +1122,7 @@ def cmd_uikit(a):
     info["entryoff"] = entry
     text_vm = next(s[2] - s[4] for s in macho_sections(core.read_bytes()) if s[:2] == ("__TEXT", "__text"))
     info["crash_reporter"] = patch_crash_reporter(core, text_vm)
+    info["dxt_cap"] = patch_dxt_cap(core)
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).
