@@ -405,14 +405,68 @@ static void hook_nscolor(void) {
     for (size_t i = 0; i < sizeof white / sizeof *white; i++)
         class_addMethod(meta, sel_registerName(white[i]), (IMP)nscolor_white, "@@:dd");
 }
+// NSScreen API sent to UIScreen (Studio's NSScreen references resolve to UIScreen objects).
+static IMP g_screen_orig_msig;
+static id screen_msig(id self, SEL _cmd, SEL sel) {
+    id sig = ((id (*)(id, SEL, SEL))g_screen_orig_msig)(self, _cmd, sel);
+    return sig ? sig : [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+static double screen_scale(id self) { return ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("scale")); }
+static double screen_min_interval(id self, SEL _cmd) {
+    long fps = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("maximumFramesPerSecond"));
+    return 1.0 / (fps > 0 ? fps : 60);
+}
+static double screen_max_interval(id self, SEL _cmd) { return 1.0 / 30; }
+static double screen_granularity(id self, SEL _cmd) { return 0; }
+static double screen_backing(id self, SEL _cmd) { return screen_scale(self); }
+static CGRect screen_frame(id self, SEL _cmd) {
+    return ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+}
+static id screen_desc(id self, SEL _cmd) {
+    CGRect b = screen_frame(self, _cmd);
+    double sc = screen_scale(self);
+    return @{ @"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:b.size],
+              @"NSDeviceResolution": [NSValue valueWithCGSize:CGSizeMake(72 * sc, 72 * sc)] };
+}
+static id screen_name(id self, SEL _cmd) { return @"Built-in Display"; }
+static id screen_screens(id self, SEL _cmd) {
+    id m = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    return m ? @[ m ] : @[];
+}
+static id screen_main(id self, SEL _cmd) {
+    return ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+}
+static void hook_uiscreen(void) {
+    Class c = objc_getClass("UIScreen");
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, @selector(methodSignatureForSelector:));
+    g_screen_orig_msig = method_getImplementation(m);
+    class_replaceMethod(c, @selector(methodSignatureForSelector:), (IMP)screen_msig, method_getTypeEncoding(m));
+    m = class_getInstanceMethod(c, @selector(forwardInvocation:));
+    class_replaceMethod(c, @selector(forwardInvocation:), (IMP)responder_forward, method_getTypeEncoding(m));
+    class_addMethod(c, sel_registerName("minimumRefreshInterval"), (IMP)screen_min_interval, "d@:");
+    class_addMethod(c, sel_registerName("maximumRefreshInterval"), (IMP)screen_max_interval, "d@:");
+    class_addMethod(c, sel_registerName("displayUpdateGranularity"), (IMP)screen_granularity, "d@:");
+    class_addMethod(c, sel_registerName("backingScaleFactor"), (IMP)screen_backing, "d@:");
+    class_addMethod(c, sel_registerName("frame"), (IMP)screen_frame, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    class_addMethod(c, sel_registerName("visibleFrame"), (IMP)screen_frame, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+    class_addMethod(c, sel_registerName("deviceDescription"), (IMP)screen_desc, "@@:");
+    class_addMethod(c, sel_registerName("localizedName"), (IMP)screen_name, "@@:");
+    class_addMethod(object_getClass((id)c), sel_registerName("screens"), (IMP)screen_screens, "@@:");
+    Class ns = objc_getClass("NSScreen");   // stub class from RbxShimCore: answer with the UIScreen
+    if (ns && ns != c) {
+        class_replaceMethod(object_getClass((id)ns), sel_registerName("mainScreen"), (IMP)screen_main, "@@:");
+        class_replaceMethod(object_getClass((id)ns), sel_registerName("screens"), (IMP)screen_screens, "@@:");
+    }
+}
 static void responder_image_added(const struct mach_header *mh, intptr_t slide) {
     bool was = g_responder_hooked;
     hook_responder();
-    if (!was && g_responder_hooked) hook_nscolor();
+    if (!was && g_responder_hooked) hook_nscolor(), hook_uiscreen();
 }
 __attribute__((constructor)) static void rbxport_hook_responder(void) {
     hook_responder();
-    if (g_responder_hooked) hook_nscolor();
+    if (g_responder_hooked) hook_nscolor(), hook_uiscreen();
     else _dyld_register_func_for_add_image(responder_image_added);
 }
 
