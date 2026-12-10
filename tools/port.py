@@ -848,7 +848,7 @@ def cmd_uikit(a):
     glue = qd / "qios_glue.o"
     qinc = qt / "include"
     vdir = next(d for d in sorted((qinc / "QtCore").iterdir()) if d.is_dir() and re.match(r"\d+\.\d+\.\d+$", d.name))
-    incs = [y for d in (qinc, qinc / "QtCore", vdir, vdir / "QtCore") for y in ("-I", d)]
+    incs = [y for d in (qinc, qinc / "QtCore", vdir, vdir / "QtCore", qt / "mkspecs" / "macx-ios-clang") for y in ("-I", d)]
     run(cxx + ["-c", "-O1", "-std=c++17", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "qios_glue.cpp", "-o", glue])
 
     libs = []
