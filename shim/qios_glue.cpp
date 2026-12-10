@@ -26,3 +26,28 @@ extern "C" int main(int argc, char *argv[]) {
     }
     return g_user_main(argc, argv);
 }
+
+// QThreadData::current() is internal to QtCore (not exported by Studio's build), but the iOS event
+// dispatcher calls it. Linking the iOS QtCore's copy would give the plugin a second, separate set of
+// per-thread data, so it would never see the events Studio posts. Instead, read the thread data Studio's
+// QtCore assigns: a QObject constructed in this thread is given exactly that.
+#include <QtCore/qobject.h>
+#include <QtCore/private/qobject_p.h>
+#include <QtCore/private/qthread_p.h>
+#include <type_traits>
+
+QT_BEGIN_NAMESPACE
+template <class T> static QThreadData *rbx_load(const T &p) {
+    if constexpr (std::is_pointer_v<T>) return p;
+    else return p.loadRelaxed();
+}
+
+QThreadData *QThreadData::current(bool) {
+    static thread_local QThreadData *cached;
+    if (!cached) {
+        QObject probe;
+        cached = rbx_load(QObjectPrivate::get(&probe)->threadData);
+    }
+    return cached;
+}
+QT_END_NAMESPACE

@@ -846,7 +846,10 @@ def cmd_uikit(a):
             forced.append(qd / want)
     info["forced_objects"] = [f.name for f in forced]
     glue = qd / "qios_glue.o"
-    run(cxx + ["-c", "-O1", REPO / "shim" / "qios_glue.cpp", "-o", glue])
+    qinc = qt / "include"
+    vdir = next(d for d in sorted((qinc / "QtCore").iterdir()) if d.is_dir() and re.match(r"\d+\.\d+\.\d+$", d.name))
+    incs = [y for d in (qinc, qinc / "QtCore", vdir, vdir / "QtCore") for y in ("-I", d)]
+    run(cxx + ["-c", "-O1", "-std=c++17", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "qios_glue.cpp", "-o", glue])
 
     libs = []
     for prl in [plug.with_suffix(".prl")] + sorted((qt / "lib").glob("libQt5*Support.prl")):
@@ -922,6 +925,17 @@ def cmd_uikit(a):
                 (work / "qios.json").write_text(json.dumps(info, indent=1))
                 sys.stderr.write(info["error"])
                 raise SystemExit("libqios.dylib did not link")
+
+    # Anything libqios defines that Studio's Qt also exports is a second copy of Studio's Qt code
+    # (only the forced objects are meant to be). Two-level binding makes libqios use its own copy.
+    mine = {x for x in run(["nm", "-gUj", out], quiet=True).stdout.split()}
+    meant = set()
+    for f in forced + [glue]:
+        meant |= set(run(["nm", "-gUj", f], quiet=True).stdout.split())
+    studio_qt = set()
+    for fw in ("QtCore", "QtGui"):
+        studio_qt |= exports_of_file(app / "Frameworks" / f"{fw}.framework" / fw)
+    info["duplicates_of_studio_qt"] = sorted((mine & studio_qt) - meant)
 
     # QPA classes must have the same virtuals on both sides; differing method sets point at a
     # feature mismatch between Studio's Qt and the iOS build.
@@ -1060,9 +1074,10 @@ def write_markdown(work: Path):
               f"- iOS Qt objects pulled in: {len(qi.get('pulled_from_ios_qt', []))} (forced: "
               f"{', '.join(qi.get('forced_objects', [])) or 'none'})",
               f"- stubbed: {len(qi.get('stubbed', []))}",
+              f"- duplicates of Studio's Qt code: {len(qi.get('duplicates_of_studio_qt', []))}",
               f"- QPA methods only in Studio's Qt / only in iOS Qt: {len(qi.get('qpa_mac_only', []))} / "
               f"{len(qi.get('qpa_ios_only', []))}"]
-        for key in ("undefined_strict", "pulled_from_ios_qt", "stubbed", "qpa_mac_only", "qpa_ios_only"):
+        for key in ("undefined_strict", "pulled_from_ios_qt", "duplicates_of_studio_qt", "stubbed", "qpa_mac_only", "qpa_ios_only"):
             if qi.get(key):
                 L += ["", f"<details><summary>{key}</summary>", "", "```"] + qi[key][:150] + ["```", "</details>"]
     top = defaultdict(int)
