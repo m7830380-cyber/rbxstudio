@@ -511,3 +511,48 @@ static void appkit_views_image_added(const struct mach_header *mh, intptr_t slid
 __attribute__((constructor)) static void rbxport_hook_appkit_views(void) {
     _dyld_register_func_for_add_image(appkit_views_image_added);
 }
+
+// ---- BC (DXT) textures on GPUs without BC support ----
+// Studio probes for BC support by creating a BC1 texture and checking for nil (macOS Metal returns
+// nil); iOS Metal asserts instead. Return nil for BC formats when the device lacks BC support, so
+// Studio takes its non-BC texture path.
+extern id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
+extern NSArray *MTLCopyAllDevices(void) __attribute__((ns_returns_retained));
+static IMP g_newtex_orig;
+static bool is_bc_format(NSUInteger f) { return (f >= 130 && f <= 143) || (f >= 150 && f <= 153); }
+static id shim_newtex(id self, SEL _cmd, id desc) {
+    NSUInteger pf = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat"));
+    if (is_bc_format(pf)) {
+        static int logged;
+        if (logged++ < 3) shim_log("newTextureWithDescriptor: BC pixelFormat %lu unsupported -> nil", (unsigned long)pf);
+        return nil;
+    }
+    return ((id (*)(id, SEL, id))g_newtex_orig)(self, _cmd, desc);
+}
+static void patch_device(id dev) {
+    if (!dev) return;
+    SEL bcq = sel_registerName("supportsBCTextureCompression");
+    if ([dev respondsToSelector:bcq] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, bcq)) return;
+    @synchronized ([NSObject class]) {
+        if (g_newtex_orig) return;
+        Class cls = object_getClass(dev);
+        SEL s = sel_registerName("newTextureWithDescriptor:");
+        Method m = class_getInstanceMethod(cls, s);
+        if (!m) return;
+        g_newtex_orig = method_getImplementation(m);
+        class_replaceMethod(cls, s, (IMP)shim_newtex, method_getTypeEncoding(m));
+        shim_log("device %s: no BC texture support, BC textures disabled", class_getName(cls));
+    }
+}
+__attribute__((ns_returns_retained)) static id shim_MTLCreateSystemDefaultDevice(void) {
+    id d = MTLCreateSystemDefaultDevice();
+    patch_device(d);
+    return d;
+}
+__attribute__((ns_returns_retained)) static NSArray *shim_MTLCopyAllDevices(void) {
+    NSArray *a = MTLCopyAllDevices();
+    for (id d in a) patch_device(d);
+    return a;
+}
+SHIM_INTERPOSE(shim_MTLCreateSystemDefaultDevice, MTLCreateSystemDefaultDevice);
+SHIM_INTERPOSE(shim_MTLCopyAllDevices, MTLCopyAllDevices);
