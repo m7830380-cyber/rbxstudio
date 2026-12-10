@@ -170,3 +170,29 @@ static int shim_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t len, 
 SHIM_INTERPOSE(shim_getpwuid, getpwuid)
 SHIM_INTERPOSE(shim_getpwnam, getpwnam)
 SHIM_INTERPOSE(shim_getpwuid_r, getpwuid_r)
+
+// ---- NSAlert: macOS-only, so the generated stand-in drops its text. Log the text and who ran it,
+// and answer runModal with NSAlertFirstButtonReturn so Studio continues down its default path.
+static void alert_log_str(id self, SEL _cmd, id s) {
+    shim_log("NSAlert %s %s", sel_getName(_cmd), s ? [[s description] UTF8String] : "(nil)");
+}
+static long alert_run_modal(id self, SEL _cmd) {
+    shim_log("NSAlert runModal from:");
+    void *frames[12];
+    int count = backtrace(frames, 12);
+    for (int i = 1; i < count; i++) crash_addr("  bt", (uintptr_t)frames[i]);
+    return 1000;
+}
+static id alert_add_button(id self, SEL _cmd, id s) {
+    shim_log("NSAlert addButtonWithTitle: %s", s ? [[s description] UTF8String] : "(nil)");
+    return nil;
+}
+
+__attribute__((constructor)) static void rbxport_hook_alert(void) {
+    Class c = objc_getClass("NSAlert");
+    if (!c) return;
+    const char *strsels[] = { "setMessageText:", "setInformativeText:" };
+    for (size_t i = 0; i < 2; i++) class_addMethod(c, sel_registerName(strsels[i]), (IMP)alert_log_str, "v@:@");
+    class_addMethod(c, sel_registerName("runModal"), (IMP)alert_run_modal, "q@:");
+    class_addMethod(c, sel_registerName("addButtonWithTitle:"), (IMP)alert_add_button, "@@:@");
+}
