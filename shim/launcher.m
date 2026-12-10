@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <os/log.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,8 +32,18 @@ static void say(const char *fmt, ...) {
     if (n < 0) return;
     if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
     buf[n++] = '\n';
+    os_log(OS_LOG_DEFAULT, "rbxport %{public}.*s", n - 1, buf);
     const char *path = getenv("RBXPORT_LOG");
     int fd = open(path ? path : "/var/mobile/Documents/RobloxStudioPort.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        // sandboxed (container) install: fall back to the app's own Documents
+        char alt[1024];
+        const char *home = getenv("HOME");
+        if (home) {
+            snprintf(alt, sizeof alt, "%s/Documents/RobloxStudioPort.log", home);
+            fd = open(alt, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        }
+    }
     if (fd >= 0) { write(fd, buf, n); close(fd); }
     if (isatty(STDERR_FILENO)) write(STDERR_FILENO, buf, n);
 }

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Smoke-test the built iOS app in the iOS Simulator on the (Apple silicon) CI runner.
+
+The device build is arm64 iOS code, which is exactly what an Apple silicon simulator runs; only the
+platform tag differs. This copies Payload/RobloxStudio.app, retags every Mach-O as iOS Simulator,
+signs it ad hoc, installs it in a fresh simulator, launches it and records what happens:
+
+  OUT/port.log        the launcher's log (RBXPORT_LOG)
+  OUT/stdout.txt      the app's stdout / stderr
+  OUT/stderr.txt
+  OUT/shot-*.png      screenshots during the run
+  OUT/crash/*.ips     crash reports of the app
+  OUT/syslog.txt      the simulator's unified log for the app (and launch failures)
+  OUT/simtest.json    summary; OUT/simtest.md the same for the job summary
+
+It never fails the job: the result is data for the next fix.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from port import APP, BUNDLE_ID, IOS_MIN, is_macho, load_commands, sdk_version  # noqa: E402
+
+
+def sh(cmd, check=False, **kw):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
+    if check and r.returncode != 0:
+        raise SystemExit(f"{' '.join(map(str, cmd))} failed:\n{r.stdout}{r.stderr}")
+    return r
+
+
+def make_sim_app(src: Path, dst: Path) -> dict:
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True)
+    sdkv = sdk_version()
+    machos = [f for f in sorted(dst.rglob("*")) if is_macho(f)]
+    problems = []
+    for f in machos:
+        tmp = f.with_name(f.name + ".vt")
+        r = sh(["xcrun", "vtool", "-set-build-version", "iossim", IOS_MIN, sdkv, "-replace", "-output", tmp, f])
+        if r.returncode != 0:
+            sh(["codesign", "--remove-signature", f])
+            r = sh(["xcrun", "vtool", "-set-build-version", "iossim", IOS_MIN, sdkv, "-replace", "-output", tmp, f])
+        if r.returncode != 0:
+            problems.append(f"vtool {f.relative_to(dst)}: {r.stderr.strip()}")
+            continue
+        os.replace(tmp, f)
+    pl = plistlib.loads((dst / "Info.plist").read_bytes())
+    pl["CFBundleSupportedPlatforms"] = ["iPhoneSimulator"]
+    pl["DTPlatformName"] = "iphonesimulator"
+    (dst / "Info.plist").write_bytes(plistlib.dumps(pl))
+    exe = dst / pl["CFBundleExecutable"]
+    # nested code first, the main executable last (as part of the bundle signature)
+    for f in machos:
+        if f == exe:
+            continue
+        r = sh(["codesign", "-f", "-s", "-", "--timestamp=none", f])
+        if r.returncode != 0:
+            problems.append(f"codesign {f.relative_to(dst)}: {r.stderr.strip()}")
+    for fw in sorted(dst.glob("Frameworks/*.framework")):
+        sh(["codesign", "-f", "-s", "-", "--timestamp=none", fw])
+    r = sh(["codesign", "-f", "-s", "-", "--timestamp=none", dst])
+    if r.returncode != 0:
+        problems.append(f"codesign app: {r.stderr.strip()}")
+    return {"machos": len(machos), "problems": problems, "executable": pl["CFBundleExecutable"]}
+
+
+def pick_device() -> tuple[str, str]:
+    rt = json.loads(sh(["xcrun", "simctl", "list", "runtimes", "-j"], check=True).stdout)["runtimes"]
+    ios = [r for r in rt if r.get("isAvailable") and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS")]
+    if not ios:
+        raise SystemExit("no iOS simulator runtime on this runner")
+    ios.sort(key=lambda r: [int(x) for x in r["version"].split(".")])
+    runtime = ios[-1]
+    types = [t["identifier"] for t in runtime.get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+    if not types:
+        types = [t["identifier"] for t in json.loads(sh(["xcrun", "simctl", "list", "devicetypes", "-j"]).stdout)
+                 ["devicetypes"] if "iPhone" in t["name"]]
+    pref = [t for t in types if "Pro-Max" in t] or types
+    return runtime["identifier"], pref[-1]
+
+
+def app_pids(exe_name: str) -> list[int]:
+    r = sh(["pgrep", "-f", f"{APP}/{exe_name}"])
+    return [int(x) for x in r.stdout.split()]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work", default="build/work")
+    ap.add_argument("--out", default="build/simtest")
+    ap.add_argument("--seconds", type=int, default=150)
+    ap.add_argument("--env", default="", help="extra KEY=VALUE pairs for the app, space separated")
+    a = ap.parse_args()
+    work, out = Path(a.work).resolve(), Path(a.out).resolve()
+    if out.exists():
+        shutil.rmtree(out)
+    (out / "crash").mkdir(parents=True)
+    res: dict = {}
+
+    def finish():
+        (out / "simtest.json").write_text(json.dumps(res, indent=1))
+        md = ["## Simulator test", "", f"- result: **{res.get('result', '?')}**"]
+        for k in ("runtime", "device", "alive_after_s", "exit_note", "crashes"):
+            if k in res:
+                md.append(f"- {k}: `{res[k]}`")
+        for name in ("port.log", "stderr.txt"):
+            p = out / name
+            if p.exists():
+                md += ["", f"<details><summary>{name} (tail)</summary>", "", "```",
+                       p.read_text(errors="replace")[-6000:], "```", "</details>"]
+        (out / "simtest.md").write_text("\n".join(md) + "\n")
+        print("\n".join(md))
+
+    src = work / "Payload" / APP
+    if not src.exists():
+        res["result"] = "no app built"
+        return finish()
+    t0 = time.time()
+    res["prepare"] = make_sim_app(src, work / "sim" / APP)
+    res["prepare_s"] = round(time.time() - t0)
+    exe = res["prepare"]["executable"]
+
+    runtime, devtype = pick_device()
+    res["runtime"], res["device"] = runtime, devtype
+    udid = sh(["xcrun", "simctl", "create", "rbxtest", devtype, runtime], check=True).stdout.strip()
+    sh(["xcrun", "simctl", "boot", udid], check=True)
+    sh(["xcrun", "simctl", "bootstatus", udid, "-b"], check=True)
+    r = sh(["xcrun", "simctl", "install", udid, work / "sim" / APP])
+    if r.returncode != 0:
+        res["result"] = "install failed"
+        res["install_error"] = (r.stdout + r.stderr)[-4000:]
+        return finish()
+
+    env = dict(os.environ)
+    child = {"RBXPORT_LOG": str(out / "port.log"), "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1"}
+    for kv in a.env.split():
+        k, _, v = kv.partition("=")
+        child[k] = v
+    for k, v in child.items():
+        env["SIMCTL_CHILD_" + k] = v
+    res["env"] = child
+    start = time.time()
+    r = sh(["xcrun", "simctl", "launch", "--terminate-running-process", f"--stdout={out / 'stdout.txt'}",
+            f"--stderr={out / 'stderr.txt'}", udid, BUNDLE_ID], env=env)
+    res["launch"] = (r.stdout + r.stderr).strip()[-2000:]
+    shots = [3, 10, 25, 45, 70, 100, 140]
+    alive_until = 0.0
+    while True:
+        el = time.time() - start
+        if app_pids(exe):
+            alive_until = el
+        elif el > 3:
+            break
+        if shots and el >= shots[0]:
+            sh(["xcrun", "simctl", "io", udid, "screenshot", out / f"shot-{shots.pop(0):03d}.png"])
+        if el > a.seconds:
+            break
+        time.sleep(1)
+    alive = bool(app_pids(exe))
+    res["alive_after_s"] = round(alive_until)
+    if alive:
+        sh(["xcrun", "simctl", "io", udid, "screenshot", out / "shot-final.png"])
+        # a sample of where the main thread is, to tell a hang from a working UI
+        for pid in app_pids(exe)[:1]:
+            sh(["sample", pid, "3", "-file", out / "sample.txt"])
+        res["result"] = f"running after {a.seconds}s"
+        sh(["xcrun", "simctl", "terminate", udid, BUNDLE_ID])
+    else:
+        res["result"] = f"exited after ~{round(alive_until)}s"
+    time.sleep(5)
+
+    crashes = []
+    for d in (Path.home() / "Library/Logs/DiagnosticReports",):
+        for f in sorted(d.glob("*")) if d.exists() else []:
+            if f.stat().st_mtime >= start - 5 and ("Roblox" in f.name or exe in f.name):
+                shutil.copy2(f, out / "crash" / f.name)
+                crashes.append(f.name)
+    res["crashes"] = crashes
+    pred = (f'process BEGINSWITH "{exe}" OR eventMessage CONTAINS "{BUNDLE_ID}" '
+            f'OR eventMessage CONTAINS "{exe}"')
+    r = sh(["xcrun", "simctl", "spawn", udid, "log", "show", "--style", "compact", "--info", "--debug",
+            "--start", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start - 5)), "--predicate", pred])
+    (out / "syslog.txt").write_text((r.stdout + r.stderr)[-3_000_000:])
+    for f in out.glob("*.txt"):
+        if f.stat().st_size > 3_000_000:
+            f.write_text(f.read_text(errors="replace")[-3_000_000:])
+    sh(["xcrun", "simctl", "shutdown", udid])
+    sh(["xcrun", "simctl", "delete", udid])
+    finish()
+
+
+if __name__ == "__main__":
+    main()

@@ -23,6 +23,14 @@ on:
         description: "Skip the UIKit layer (no Qt-for-iOS build; offscreen only)"
         type: boolean
         default: false
+      simtest:
+        description: "Launch the build in the iOS Simulator and record logs/crashes/screenshots"
+        type: boolean
+        default: true
+      sim_env:
+        description: "Extra environment for the simulator run (KEY=VALUE KEY2=VALUE2)"
+        required: false
+        default: ""
 
 permissions:
   contents: write          # builds are published as releases of this private repo
@@ -114,9 +122,18 @@ jobs:
           python3 tools/port.py all --zip build/studio.zip --work build/work \
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
 
+      - name: Simulator test
+        if: ${{ inputs.simtest }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          SIM_ENV: ${{ inputs.sim_env }}
+        run: python3 tools/simtest.py --work build/work --out build/simtest --env "$SIM_ENV"
+
       - name: Summary
         if: always()
         run: |
+          [ -f build/simtest/simtest.md ] && cat build/simtest/simtest.md >> "$GITHUB_STEP_SUMMARY"
           [ -f build/work/report.md ] && cat build/work/report.md >> "$GITHUB_STEP_SUMMARY" || echo "no report" >> "$GITHUB_STEP_SUMMARY"
 
       # Builds go to a release of this (private) repo instead of Actions artifacts, which
@@ -139,6 +156,7 @@ jobs:
               | xargs tar czf ../report.tgz) || true
             [ -s build/report.tgz ] && files+=(build/report.tgz)
           fi
+          [ -d build/simtest ] && tar czf build/simtest.tgz -C build simtest && files+=(build/simtest.tgz)
           for t in build/*.tipa; do [ -f "$t" ] && files+=("$t"); done
           [ ${#files[@]} -gt 0 ] || { echo "nothing to publish"; exit 0; }
           gh release create "$tag" "${files[@]}" --prerelease --title "$tag" \
