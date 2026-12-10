@@ -84,7 +84,7 @@ __attribute__((constructor)) static void rbxport_boot(void) {
 
     NSString *plugins = [bundle stringByAppendingPathComponent:@"qtplugins"];
     setenv("QT_PLUGIN_PATH", plugins.fileSystemRepresentation, 0);
-    setenv("QT_QPA_PLATFORM", "offscreen", 0);  // the cocoa plugin is not shipped; see README stage 3
+    setenv("QT_QPA_PLATFORM", "ios", 0);  // Qt's UIKit plugin, Frameworks/libqios.dylib
     setenv("QT_LOGGING_TO_CONSOLE", "1", 0);
     load_env_file("/var/mobile/Documents/rbxport.env");
 

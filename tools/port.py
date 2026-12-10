@@ -8,6 +8,8 @@ accept and bind it:
   analyze   find every system library and symbol the binaries import that iOS lacks
   shims     generate + compile RbxShimCore (stubs) and one Shim<Lib>.framework per missing lib
   patch     retag the Mach-Os as iOS, rewrite load commands to iOS paths or shims, fix rpaths
+  uikit     link Qt's UIKit platform plugin against Studio's Qt, turn the Studio executable into
+            RobloxStudioCore.dylib and put a launcher in front so UIApplicationMain owns startup
   verify    simulate two-level binding against the iOS SDK and the patched bundle
   sign      fake-sign with ldid (TrollStore signs again on install)
   package   zip Payload/ into a .tipa
@@ -41,7 +43,7 @@ IOS_MIN = "16.0"
 
 # Helper programs and nested apps that have no use on iOS.
 DROP_MACOS = {"RobloxCrashHandler", "RobloxStudio.app", "RobloxStudioInstaller.app"}
-# Qt plugins that are Cocoa front-ends. Replaced by offscreen now, by a UIKit QPA plugin later.
+# Qt plugins that are Cocoa front-ends. The uikit step adds Qt's iOS platform plugin instead.
 DROP_PLUGINS = {"platforms/libqcocoa.dylib", "styles/libqmacstyle.dylib"}
 
 # macOS-only libraries -> iOS libraries whose exports stand in for them (the shim re-exports them).
@@ -713,6 +715,248 @@ def cmd_patch(a):
 
 
 # ---------------------------------------------------------------------------------------------
+# uikit: Qt's iOS platform plugin + a launcher that lets it own process startup
+
+CORE = "RobloxStudioCore"
+LC_SEGMENT_64, LC_MAIN, LC_LOAD_DYLINKER, LC_DYLD_ENVIRONMENT = 0x19, 0x80000028, 0xE, 0x27
+# Main-thread stack Qt sets aside for Studio's main() (iOS main thread stack is 1 MB).
+QT_USER_STACK = 640 * 1024
+QPA_CLASSES = ["20QPlatformIntegration", "14QPlatformTheme", "15QPlatformWindow", "15QPlatformScreen",
+               "21QPlatformBackingStore", "21QPlatformInputContext", "17QPlatformServices",
+               "24QPlatformNativeInterface", "22QPlatformOpenGLContext", "17QPlatformClipboard",
+               "15QPlatformCursor", "13QPlatformMenu", "16QPlatformMenuBar", "17QPlatformMenuItem"]
+
+
+def exe_to_dylib(p: Path, install_name: str) -> int:
+    """Turn an MH_EXECUTE into an MH_DYLIB that dlopen accepts. Returns the entry point offset.
+
+    Segment indices must not change (rebase/fixup info refers to segments by index), so
+    __PAGEZERO stays as an empty, renamed segment. LC_MAIN and LC_LOAD_DYLINKER are dropped and an
+    LC_ID_DYLIB is added in the header padding."""
+    d = bytearray(p.read_bytes())
+    magic, _cpu, _sub, ftype, ncmds, sizeofcmds, flags, _r = struct.unpack_from("<8I", d)
+    if magic != 0xFEEDFACF or ftype != 2:
+        raise SystemExit(f"{p}: not a thin 64-bit executable (filetype {ftype})")
+    o, cmds, text_vm, first_sect, entry = 32, [], None, None, None
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", d, o)
+        raw = bytearray(d[o:o + size])
+        if cmd == LC_SEGMENT_64:
+            seg = raw[8:24].rstrip(b"\0")
+            vmaddr = struct.unpack_from("<Q", raw, 24)[0]
+            nsects = struct.unpack_from("<I", raw, 64)[0]
+            if seg == b"__TEXT":
+                text_vm = vmaddr
+            for s in range(nsects):
+                off = struct.unpack_from("<I", raw, 72 + s * 80 + 48)[0]
+                if off and (first_sect is None or off < first_sect):
+                    first_sect = off
+        if cmd == LC_MAIN:
+            entry = struct.unpack_from("<Q", raw, 8)[0]
+        elif cmd in (LC_LOAD_DYLINKER, LC_DYLD_ENVIRONMENT):
+            pass
+        else:
+            cmds.append(raw)
+        o += size
+    if entry is None or text_vm is None or first_sect is None:
+        raise SystemExit(f"{p}: no LC_MAIN/__TEXT")
+    for raw in cmds:
+        if struct.unpack_from("<I", raw)[0] == LC_SEGMENT_64 and raw[8:24].rstrip(b"\0") == b"__PAGEZERO":
+            raw[8:24] = b"__RBXNULL".ljust(16, b"\0")
+            struct.pack_into("<4Q2I", raw, 24, text_vm, 0, 0, 0, 0, 0)
+    name = install_name.encode() + b"\0"
+    name += b"\0" * (-(24 + len(name)) % 8)
+    cmds.append(bytearray(struct.pack("<6I", LC_ID_DYLIB, 24 + len(name), 24, 1, 0x10000, 0x10000) + name))
+    blob = b"".join(cmds)
+    if 32 + len(blob) > first_sect:
+        raise SystemExit(f"{p}: header padding too small for LC_ID_DYLIB ({32 + len(blob)} > {first_sect})")
+    flags &= ~0x200000                                          # MH_PIE is for executables only
+    struct.pack_into("<I", d, 12, 6)                            # MH_DYLIB
+    struct.pack_into("<III", d, 16, len(cmds), len(blob), flags)
+    end = 32 + max(sizeofcmds, len(blob))
+    d[32:end] = blob + b"\0" * (end - 32 - len(blob))
+    p.write_bytes(bytes(d))
+    return entry
+
+
+def prl_libs(prl: Path, qt: Path) -> list[str]:
+    if not prl.exists():
+        return []
+    m = re.search(r"^QMAKE_PRL_LIBS\s*=\s*(.*)$", prl.read_text(), re.M)
+    if not m:
+        return []
+    s = m.group(1)
+    for k, v in (("$$[QT_INSTALL_LIBS]", qt / "lib"), ("$$[QT_INSTALL_PLUGINS]", qt / "plugins"),
+                 ("$$[QT_INSTALL_PREFIX]", qt)):
+        s = s.replace(k, str(v))
+    toks, out = s.split(), []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-framework", "-weak_framework") and i + 1 < len(toks):
+            out.append(f"{t} {toks[i + 1]}")
+            i += 2
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def ld_undefined(text: str) -> list[str]:
+    return sorted(set(re.findall(r'^\s+"(.+)", referenced from:', text, re.M)))
+
+
+def symbol_set(paths) -> set:
+    out = set()
+    for p in paths:
+        r = run(["nm", "-gUj", p], check=False, quiet=True)
+        out |= {s for s in r.stdout.split() if s.startswith("_")}
+    return out
+
+
+def cmd_uikit(a):
+    work = Path(a.work)
+    app = w_app(work)
+    man = json.loads((work / "manifest.json").read_text())
+    if not a.qt_ios:
+        log("uikit: no --qt-ios given, keeping the headless layout")
+        return
+    if man.get("core"):
+        raise SystemExit("uikit already ran on this work dir")
+    qt = Path(a.qt_ios).resolve()
+    plug = qt / "plugins" / "platforms" / "libqios.a"
+    if not plug.exists():
+        raise SystemExit(f"{plug} missing: build Qt for iOS first (tools/build_qt_ios.sh)")
+    qd = work / "qios"
+    if qd.exists():
+        shutil.rmtree(qd)
+    qd.mkdir()
+    sdk = sdk_path()
+    cxx = ["xcrun", "--sdk", "iphoneos", "clang++", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk]
+    info: dict = {"qt": str(qt)}
+
+    # iOS builds of the QtCore pieces whose Mac builds would do the wrong thing for the plugin
+    # (qt_apple_sharedApplication asks NSApplication; the CF event dispatcher lacks UIKit hooks).
+    core_a = qt / "lib" / "libQt5Core.a"
+    members = run(["ar", "-t", core_a]).stdout.split()
+    forced = []
+    for want in ("qcore_mac.o", "qeventdispatcher_cf.o"):
+        if want in members:
+            subprocess.run(["ar", "-x", str(core_a), want], cwd=qd, check=True)
+            forced.append(qd / want)
+    info["forced_objects"] = [f.name for f in forced]
+    glue = qd / "qios_glue.o"
+    run(cxx + ["-c", "-O1", REPO / "shim" / "qios_glue.cpp", "-o", glue])
+
+    libs = []
+    for prl in [plug.with_suffix(".prl")] + sorted((qt / "lib").glob("libQt5*Support.prl")):
+        libs += prl_libs(prl, qt)
+    fallback_names = ("Qt5Core", "Qt5Gui")
+    normal, fallback = [], []
+    for t in libs:
+        (fallback if any(f"-l{n}" == t or f"lib{n}.a" in t for n in fallback_names) else normal).append(t)
+    for t in prl_libs(qt / "lib" / "libQt5Gui.prl", qt) + prl_libs(core_a.with_suffix(".prl"), qt):
+        fallback.append(t)
+    dedup = lambda xs: [x for i, x in enumerate(xs) if x not in xs[:i]]
+    normal, fallback = dedup(normal), dedup(fallback)
+    sysfw = ["UIKit", "Foundation", "QuartzCore", "CoreText", "CoreGraphics", "CoreFoundation", "OpenGLES",
+             "AudioToolbox", "MobileCoreServices", "ImageIO", "AssetsLibrary", "Photos", "Metal",
+             "UniformTypeIdentifiers"]
+    out = app / "Frameworks" / "libqios.dylib"
+    base = cxx + ["-dynamiclib", "-install_name", "@rpath/libqios.dylib", "-Wl,-headerpad_max_install_names",
+                  "-Wl,-rpath,@loader_path", "-Wl,-rpath,@executable_path/Frameworks",
+                  "-Wl,-unexported_symbol,_main", "-F", app / "Frameworks", "-framework", "QtGui",
+                  "-framework", "QtCore", f"-Wl,-force_load,{plug}", glue, *forced,
+                  "-L", qt / "lib", "-L", qt / "plugins" / "platforms"]
+    split = lambda xs: [y for x in xs for y in x.split(" ", 1)]
+    tail = [y for f in sysfw for y in ("-framework", f)] + ["-lz", "-lc++", "-o", out]
+
+    # 1: only Studio's Qt for QtCore/QtGui. 2: let the iOS archives fill gaps (logged).
+    # 3: stub what is still missing.
+    r = run(base + split(normal) + tail, check=False)
+    info["undefined_strict"] = ld_undefined(r.stderr + r.stdout)
+    info["pass"] = 1
+    if r.returncode != 0:
+        info["pass"] = 2
+        cmd2 = base + split(normal) + split(fallback) + ["-Wl,-why_load"] + tail
+        r = run(cmd2, check=False)
+        if r.returncode != 0 and "why_load" in r.stderr:
+            cmd2.remove("-Wl,-why_load")
+            r = run(cmd2, check=False)
+        txt = r.stdout + r.stderr
+        info["pulled_from_ios_qt"] = sorted(set(re.findall(r"(libQt5(?:Core|Gui)\.a\([^)]+\))", txt)))
+        info["undefined_pass2"] = ld_undefined(txt)
+        if r.returncode != 0:
+            info["pass"] = 3
+            und = set(info["undefined_pass2"])
+            inputs = [plug, glue, *forced] + sorted((qt / "lib").glob("libQt5*Support.a"))
+            mangled = set()
+            for p in inputs:
+                rr = run(["nm", "-uj", p], check=False, quiet=True)
+                mangled |= {s for s in rr.stdout.split() if s.startswith("_")}
+            ml = sorted(mangled)
+            dem = subprocess.run(["xcrun", "c++filt"], input="\n".join(ml), capture_output=True,
+                                 text=True).stdout.splitlines()
+            pick = {}
+            for m_, d_ in zip(ml, dem):
+                pick.setdefault(m_, m_)
+                pick.setdefault(d_.strip(), m_)
+            stubs, src = [], ['#include <stdio.h>']
+            for i, u in enumerate(sorted(und)):
+                m_ = pick.get(u)
+                if not m_:
+                    continue
+                stubs.append(m_)
+                if u.startswith(("vtable for", "typeinfo")) or "staticMetaObject" in u:
+                    src.append(f'__attribute__((used, aligned(16))) char rbx_qd{i}[512] __asm__("{m_}");')
+                else:
+                    src.append(f'long rbx_qs{i}(void) __asm__("{m_}");\nlong rbx_qs{i}(void) {{ static int once; '
+                               f'if (!once++) fprintf(stderr, "libqios stub called: %s\\n", "{objc_str(u)}"); return 0; }}')
+            (qd / "stubs.c").write_text("\n".join(src) + "\n")
+            run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
+                 "-c", qd / "stubs.c", "-o", qd / "stubs.o"])
+            info["stubbed"] = stubs
+            r = run(base + [qd / "stubs.o"] + split(normal) + split(fallback) + tail, check=False)
+            if r.returncode != 0:
+                info["error"] = (r.stdout + r.stderr)[-6000:]
+                (work / "qios.json").write_text(json.dumps(info, indent=1))
+                sys.stderr.write(info["error"])
+                raise SystemExit("libqios.dylib did not link")
+
+    # QPA classes must have the same virtuals on both sides; differing method sets point at a
+    # feature mismatch between Studio's Qt and the iOS build.
+    mac_gui = exports_of_file(app / "Frameworks" / "QtGui.framework" / "QtGui")
+    ios_gui = symbol_set([qt / "lib" / "libQt5Gui.a"])
+    qpa = lambda ss: {s for s in ss if any(c in s for c in QPA_CLASSES) and s.startswith("__ZN")}
+    mq, iq = qpa(mac_gui), qpa(ios_gui)
+    info["qpa_mac_only"] = sorted(mq - iq)
+    info["qpa_ios_only"] = sorted(iq - mq)
+
+    # Studio executable -> RobloxStudioCore; the launcher takes its place as CFBundleExecutable.
+    main_rel = man["main"]
+    exe = app / main_rel
+    core = app / CORE
+    os.replace(exe, core)
+    entry = exe_to_dylib(core, f"@executable_path/{CORE}")
+    info["entryoff"] = entry
+    run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
+         "-fobjc-arc", "-O1", "-framework", "Foundation", "-Wl,-rpath,@executable_path/Frameworks",
+         "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m", "-o", exe])
+
+    plist = plistlib.loads((app / "Info.plist").read_bytes())
+    plist.update({"RbxEntryOffset": entry, "QtRunLoopIntegrationStackSize": QT_USER_STACK})
+    (app / "Info.plist").write_bytes(plistlib.dumps(plist))
+
+    man["machos"] = [CORE if m == main_rel else m for m in man["machos"]] + [main_rel, "Frameworks/libqios.dylib"]
+    man["core"] = CORE
+    (work / "manifest.json").write_text(json.dumps(man, indent=1))
+    (work / "qios.json").write_text(json.dumps(info, indent=1))
+    log(f"uikit: libqios.dylib linked in pass {info['pass']} ({len(info['undefined_strict'])} symbols missing "
+        f"from Studio's Qt, {len(info.get('stubbed', []))} stubbed), QPA mismatch "
+        f"{len(info['qpa_mac_only'])}/{len(info['qpa_ios_only'])}, Studio entry at 0x{entry:x}")
+
+
+# ---------------------------------------------------------------------------------------------
 # verify: simulate two-level-namespace binding of the patched bundle
 
 
@@ -807,6 +1051,20 @@ def write_markdown(work: Path):
             L += ["", f"<details><summary>{rel}</summary>", "", "```"]
             L += v["missing_libs"] + v["unresolved"][:80]
             L += ["```", "</details>"]
+    qi = json.loads((work / "qios.json").read_text()) if (work / "qios.json").exists() else None
+    if qi:
+        L += ["", "## UIKit layer (libqios.dylib)", "",
+              f"Linked in pass {qi.get('pass')} (1 = only Studio's Qt, 2 = iOS Qt archives filled gaps, "
+              f"3 = stubs). Studio entry offset: `{hex(qi['entryoff']) if 'entryoff' in qi else '?'}`.", "",
+              f"- symbols Studio's Qt lacks: {len(qi.get('undefined_strict', []))}",
+              f"- iOS Qt objects pulled in: {len(qi.get('pulled_from_ios_qt', []))} (forced: "
+              f"{', '.join(qi.get('forced_objects', [])) or 'none'})",
+              f"- stubbed: {len(qi.get('stubbed', []))}",
+              f"- QPA methods only in Studio's Qt / only in iOS Qt: {len(qi.get('qpa_mac_only', []))} / "
+              f"{len(qi.get('qpa_ios_only', []))}"]
+        for key in ("undefined_strict", "pulled_from_ios_qt", "stubbed", "qpa_mac_only", "qpa_ios_only"):
+            if qi.get(key):
+                L += ["", f"<details><summary>{key}</summary>", "", "```"] + qi[key][:150] + ["```", "</details>"]
     top = defaultdict(int)
     for dep, syms in rep["missing"].items():
         for s in syms:
@@ -853,6 +1111,7 @@ def cmd_all(a):
     cmd_analyze(a)
     cmd_shims(a)
     cmd_patch(a)
+    cmd_uikit(a)
     cmd_verify(a)
     cmd_sign(a)
     cmd_package(a)
@@ -860,16 +1119,18 @@ def cmd_all(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prepare", "analyze", "shims", "patch", "verify", "sign", "package", "all"])
+    ap.add_argument("step", choices=["prepare", "analyze", "shims", "patch", "uikit", "verify", "sign", "package",
+                                         "all"])
     ap.add_argument("--work", default="build/work")
     ap.add_argument("--zip", help="Mac Studio zip (prepare/all)")
     ap.add_argument("--out", default="build/RobloxStudio.tipa")
     ap.add_argument("--keep-cocoa", action="store_true", help="keep libqcocoa/libqmacstyle in the bundle")
+    ap.add_argument("--qt-ios", help="static Qt for iOS (tools/build_qt_ios.sh prefix) for the UIKit layer")
     ap.add_argument("--strict", action="store_true", help="fail if verify finds unresolved imports")
     a = ap.parse_args()
     if a.step in ("prepare", "all") and not a.zip:
         ap.error("--zip is required")
-    {"prepare": cmd_prepare, "analyze": cmd_analyze, "shims": cmd_shims, "patch": cmd_patch,
+    {"prepare": cmd_prepare, "analyze": cmd_analyze, "shims": cmd_shims, "patch": cmd_patch, "uikit": cmd_uikit,
      "verify": cmd_verify, "sign": cmd_sign, "package": cmd_package, "all": cmd_all}[a.step](a)
 
 

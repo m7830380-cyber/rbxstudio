@@ -19,6 +19,10 @@ on:
         description: "Fail the build if verify finds unresolved imports"
         type: boolean
         default: false
+      headless:
+        description: "Skip the UIKit layer (no Qt-for-iOS build; offscreen only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write          # builds are published as releases of this private repo
@@ -30,7 +34,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15          # Apple silicon, Xcode with the iPhoneOS SDK
-    timeout-minutes: 90
+    timeout-minutes: 240       # the first Qt-for-iOS build takes most of this; later runs hit the cache
     steps:
       - name: Refuse to run in a public repository
         if: ${{ !github.event.repository.private }}
@@ -68,14 +72,44 @@ jobs:
           mkdir -p build
           tools/fetch_studio.sh download "${{ steps.ver.outputs.version }}" build/studio.zip "$IN_CHANNEL"
 
+      # Qt's UIKit platform plugin is built from source, configured to match Studio's Mac Qt.
+      - name: Probe Studio's Qt
+        id: qtprobe
+        if: ${{ !inputs.headless }}
+        run: python3 tools/qt_probe.py build/studio.zip | tee -a "$GITHUB_OUTPUT"
+
+      - name: Restore Qt for iOS
+        id: qtcache
+        if: ${{ !inputs.headless }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/qt-ios
+          key: qt-ios-${{ steps.qtprobe.outputs.version }}-${{ steps.qtprobe.outputs.key }}-${{ hashFiles('tools/build_qt_ios.sh') }}
+
+      - name: Build Qt for iOS
+        if: ${{ !inputs.headless && steps.qtcache.outputs.cache-hit != 'true' }}
+        run: |
+          xcodebuild -version
+          tools/build_qt_ios.sh "${{ steps.qtprobe.outputs.version }}" "$HOME/qt-ios" ${{ steps.qtprobe.outputs.flags }}
+
+      # Saved right away so a later failing step does not throw the 40-minute build away.
+      - name: Save Qt for iOS
+        if: ${{ !inputs.headless && steps.qtcache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/qt-ios
+          key: ${{ steps.qtcache.outputs.cache-primary-key }}
+
       - name: Port
         env:
           KEEP_COCOA: ${{ inputs.keep_cocoa }}
           STRICT: ${{ inputs.strict }}
+          HEADLESS: ${{ inputs.headless }}
         run: |
           flags=()
           [ "$KEEP_COCOA" = true ] && flags+=(--keep-cocoa)
           [ "$STRICT" = true ] && flags+=(--strict)
+          [ "$HEADLESS" = true ] || flags+=(--qt-ios "$HOME/qt-ios")
           xcodebuild -version
           python3 tools/port.py all --zip build/studio.zip --work build/work \
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
@@ -96,8 +130,12 @@ jobs:
         run: |
           tag="build-${VER}-${GITHUB_RUN_NUMBER}"
           files=()
+          mkdir -p build/work
+          for f in "$HOME"/qt-ios/configure.out "$HOME"/qt-ios/config.summary "$RUNNER_TEMP"/qt-ios-build/build/config.log "$RUNNER_TEMP"/qt-ios-build/build/make.log; do
+            [ -f "$f" ] && mkdir -p build/work/qtlogs && tail -c 2000000 "$f" > "build/work/qtlogs/$(basename "$f")"
+          done
           if [ -d build/work ]; then
-            (cd build/work && ls -d report.json report.md verify.json patch.json manifest.json shims/src shims/*.json 2>/dev/null \
+            (cd build/work && ls -d qios.json qios/stubs.c qtlogs report.json report.md verify.json patch.json manifest.json shims/src shims/*.json 2>/dev/null \
               | xargs tar czf ../report.tgz) || true
             [ -s build/report.tgz ] && files+=(build/report.tgz)
           fi
