@@ -813,9 +813,9 @@ static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v;
 static int rehash_functions(uint8_t *m, size_t n, int *stale_before) {
     if (n < 88) return -1;
     uint64_t fl = rd64(m + 24), fls = rd64(m + 32), bco = rd64(m + 72), bcs = rd64(m + 80);
-    if (fl + 4 > n || fls > n - fl || bco > n || bcs > n - bco) return -1;
+    if (fl + 4 > n || fls > n - fl - 4 || bco > n || bcs > n - bco) return -1;
     uint32_t cnt = rd32(m + fl);
-    size_t pos = fl + 4, end = fl + fls;
+    size_t pos = fl + 4, end = fl + 4 + fls; // the header size excludes the u32 count
     int fixed = 0;
     for (uint32_t i = 0; i < cnt && pos + 4 <= end; i++) {
         uint32_t esz = rd32(m + pos);
