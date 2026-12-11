@@ -1,6 +1,7 @@
 // Logging, message-absorbing stub classes and process boot for the ported Studio.
 #import <Foundation/Foundation.h>
 #import "shim_common.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -803,6 +804,45 @@ static int retarget_triples(uint8_t *m, size_t n, bool sim) {
     }
     return done;
 }
+// Each function entry in a metallib's function list carries a HASH tag: SHA-256 of that function's
+// bitcode module (MDSZ bytes at bitcodeOffset + OFFT[2]). Metal's compiler request rejects the
+// library as "Corrupted" when it no longer matches, so recompute it after patching the bitcode.
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static int rehash_functions(uint8_t *m, size_t n, int *stale_before) {
+    if (n < 88) return -1;
+    uint64_t fl = rd64(m + 24), fls = rd64(m + 32), bco = rd64(m + 72), bcs = rd64(m + 80);
+    if (fl + 4 > n || fls > n - fl || bco > n || bcs > n - bco) return -1;
+    uint32_t cnt = rd32(m + fl);
+    size_t pos = fl + 4, end = fl + fls;
+    int fixed = 0;
+    for (uint32_t i = 0; i < cnt && pos + 4 <= end; i++) {
+        uint32_t esz = rd32(m + pos);
+        if (esz < 4 || esz > end - pos) return -2;
+        size_t t = pos + 4, te = pos + esz;
+        uint8_t *hash = NULL; uint64_t mdsz = 0, boff = UINT64_MAX;
+        while (t + 4 <= te) {
+            if (!memcmp(m + t, "ENDT", 4)) break;
+            if (t + 6 > te) break;
+            uint16_t len = rd16(m + t + 4);
+            const uint8_t *d = m + t + 6;
+            if (t + 6 + len > te) break;
+            if (!memcmp(m + t, "HASH", 4) && len == 32) hash = (uint8_t *)d;
+            else if (!memcmp(m + t, "MDSZ", 4) && len == 8) mdsz = rd64(d);
+            else if (!memcmp(m + t, "OFFT", 4) && len == 24) boff = rd64(d + 16);
+            t += 6 + len;
+        }
+        if (hash && boff != UINT64_MAX && mdsz && boff <= bcs && mdsz <= bcs - boff) {
+            uint8_t h[32];
+            CC_SHA256(m + bco + boff, (CC_LONG)mdsz, h);
+            if (memcmp(h, hash, 32)) { memcpy(hash, h, 32); fixed++; }
+        }
+        pos += esz;
+    }
+    (void)stale_before;
+    return fixed;
+}
 static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     const void *p = NULL; size_t n = 0;
     dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
@@ -820,7 +860,14 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
         // Header byte 11 is the target OS (0 = unspecified in Studio's pack). The simulator's
         // Metal refuses pipelines from libraries not marked as simulator (0x87) builds.
         if (g_metal_sim && n > 16) ((uint8_t *)copy)[11] = 0x87;
-        retarget_triples(copy, n, g_metal_sim);
+        uint8_t *orig = malloc(n);
+        memcpy(orig, copy, n);
+        int pre = rehash_functions(orig, n, NULL); // >0 here would mean we misread the format
+        free(orig);
+        int rt = retarget_triples(copy, n, g_metal_sim);
+        int rh = rehash_functions(copy, n, NULL);
+        static int lh;
+        if (lh++ < 6) shim_log("metallib %zu bytes: %d triples retargeted, %d hashes updated (stale before patch: %d)", n, rt, rh, pre);
         dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
         r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
         static int logged;
