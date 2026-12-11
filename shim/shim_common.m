@@ -923,6 +923,24 @@ static void shim_cb_addcompleted(id self, SEL _cmd, void (^handler)(id)) {
     };
     ((void (*)(id, SEL, id))g_cb_addcompleted)(self, _cmd, wrapped);
 }
+// Studio's macOS renderer requires a Mac GPU family / macOS feature set and otherwise reports
+// "graphics card does not meet minimum requirements". Apple-silicon iPhones have the same GPU
+// generation as M-series Macs (BC formats are handled separately), so answer yes for those.
+static IMP g_supfam, g_supfs;
+static BOOL shim_supfam(id self, SEL _cmd, NSInteger fam) {
+    BOOL r = ((BOOL (*)(id, SEL, NSInteger))g_supfam)(self, _cmd, fam);
+    BOOL mac = fam == 2001 || fam == 2002 || fam == 4001 || fam == 4002;
+    static int n;
+    if (n++ < 24) shim_log("supportsFamily:%ld -> %d%s", (long)fam, r, (!r && mac) ? " (spoofed yes)" : "");
+    return r || mac;
+}
+static BOOL shim_supfs(id self, SEL _cmd, NSUInteger fs) {
+    BOOL r = ((BOOL (*)(id, SEL, NSUInteger))g_supfs)(self, _cmd, fs);
+    BOOL mac = fs >= 10000 && fs <= 10005;
+    static int n;
+    if (n++ < 24) shim_log("supportsFeatureSet:%lu -> %d%s", (unsigned long)fs, r, (!r && mac) ? " (spoofed yes)" : "");
+    return r || mac;
+}
 static void patch_device(id dev) {
     if (!dev) return;
     @synchronized ([NSObject class]) {
@@ -948,6 +966,8 @@ static void patch_device(id dev) {
         g_newbuf_bytes = swizzle_dev(cls, "newBufferWithBytes:length:options:", (IMP)shim_newbuf_bytes);
         g_newbuf_nocopy = swizzle_dev(cls, "newBufferWithBytesNoCopy:length:options:deallocator:", (IMP)shim_newbuf_nocopy);
         g_newheap = swizzle_dev(cls, "newHeapWithDescriptor:", (IMP)shim_newheap);
+        g_supfam = swizzle_dev(cls, "supportsFamily:", (IMP)shim_supfam);
+        g_supfs = swizzle_dev(cls, "supportsFeatureSet:", (IMP)shim_supfs);
         shim_log("device %s: BC %s; managed storage remapped", class_getName(cls), g_dev_has_bc ? "yes" : "no (BC textures disabled)");
         // Find the concrete buffer and blit-encoder classes and give them the macOS sync calls.
         void *buf = ((void *(*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(dev, sel_registerName("newBufferWithLength:options:"), 16, 0);
