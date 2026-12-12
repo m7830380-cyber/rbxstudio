@@ -119,11 +119,22 @@ def main():
         for k in ("runtime", "device", "alive_after_s", "exit_note", "crashes"):
             if k in res:
                 md.append(f"- {k}: `{res[k]}`")
-        for name in ("disasm.txt", "port.log", "stderr.txt"):
+        for name, limit, from_head in (
+            ("screens.txt", 6000, True),
+            ("port_summary.txt", 8000, True),
+            ("sample.txt", 5000, True),
+            ("disasm.txt", 4000, False),
+            ("port.log", 4000, False),
+            ("stdout.txt", 3000, False),
+            ("stderr.txt", 3000, False),
+        ):
             p = out / name
-            if p.exists():
-                md += ["", f"<details><summary>{name} (tail)</summary>", "", "```",
-                       p.read_text(errors="replace")[-6000:], "```", "</details>"]
+            if p.exists() and p.stat().st_size > 0:
+                txt = p.read_text(errors="replace")
+                chunk = txt[:limit] if from_head else txt[-limit:]
+                label = "head" if from_head else "tail"
+                md += ["", f"<details><summary>{name} ({label})</summary>", "", "```",
+                       chunk, "```", "</details>"]
         (out / "simtest.md").write_text("\n".join(md) + "\n")
         print("\n".join(md))
 
@@ -149,8 +160,8 @@ def main():
 
     env = dict(os.environ)
     child = {"RBXPORT_LOG": str(out / "port.log"), "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
-             # Metal API validation, logging instead of asserting: names the misuse behind GPU aborts.
-             "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "nslog"}
+             # Metal API validation errors (warnings disabled so redundant-set spam does not drown the log).
+             "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "ignore"}
     for kv in a.env.split():
         k, _, v = kv.partition("=")
         child[k] = v
@@ -208,7 +219,94 @@ def main():
         disasm_crash(work / "sim" / APP, out)
     except Exception as e:  # never fail the test over the post-mortem
         res["disasm_error"] = repr(e)
+    try:
+        summarize_port_log(out)
+    except Exception as e:
+        res["port_summary_error"] = repr(e)
+    try:
+        inspect_screenshots(out)
+    except Exception as e:
+        res["screens_error"] = repr(e)
     finish()
+
+
+def summarize_port_log(out: Path):
+    p = out / "port.log"
+    if not p.exists():
+        return
+    lines = p.read_text(errors="replace").splitlines()
+    keep = []
+    seen = set()
+    import re
+    pat = re.compile(r"^(====|launcher:|alloc |malloc zone|stub msg|throw |NSAlert|metallib|newLibraryWith|"
+                     r"render pipeline|cb commit|cb completed|supportsFamily|supportsFeatureSet|setLayer:|"
+                     r"device |texture |heap |blit encoder|command buffer|=== fatal|uncaught |ignored |open )")
+    for l in lines:
+        if pat.search(l):
+            key = l[:140]
+            if key not in seen:
+                seen.add(key)
+                keep.append(l)
+    out_lines = [f"total lines: {len(lines)}, unique key lines: {len(keep)}", "--- HEAD (first 40 lines) ---"]
+    out_lines += lines[:40]
+    out_lines += ["--- KEY LINES ---"]
+    out_lines += keep[:160]
+    (out / "port_summary.txt").write_text("\n".join(out_lines) + "\n")
+
+
+def inspect_screenshots(out: Path):
+    shots = sorted(out.glob("shot-*.png"))
+    if not shots:
+        return
+    swift_src = r'''
+import Foundation
+import AppKit
+import Vision
+
+for path in CommandLine.arguments.dropFirst() {
+    guard let img = NSImage(contentsOfFile: path),
+          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        print("\(URL(fileURLWithPath: path).lastPathComponent): failed to load")
+        continue
+    }
+    let w = cg.width, h = cg.height
+    var avg = "?", std = "?"
+    let rep = NSBitmapImageRep(cgImage: cg)
+    if let data = rep.bitmapData {
+        let bpp = max(1, rep.bitsPerPixel / 8), bpr = rep.bytesPerRow
+        var sr = 0.0, sg = 0.0, sb = 0.0, sr2 = 0.0, n = 0.0
+        for y in stride(from: 0, to: h, by: 8) {
+            for x in stride(from: 0, to: w, by: 8) {
+                let p = data + y * bpr + x * bpp
+                let r = Double(p[0]), g = Double(p[1]), b = Double(p[2])
+                sr += r; sg += g; sb += b
+                let lum = 0.299*r + 0.587*g + 0.114*b
+                sr2 += lum * lum; n += 1
+            }
+        }
+        if n > 0 {
+            let mr = sr/n, mg = sg/n, mb = sb/n
+            let ml = 0.299*mr + 0.587*mg + 0.114*mb
+            avg = String(format: "%.0f,%.0f,%.0f", mr, mg, mb)
+            std = String(format: "%.1f", sqrt(max(0.0, sr2/n - ml*ml)))
+        }
+    }
+    var texts: [String] = []
+    let req = VNRecognizeTextRequest { r, _ in
+        if let obs = r.results as? [VNRecognizedTextObservation] {
+            for o in obs { if let top = o.topCandidates(1).first { texts.append(top.string) } }
+        }
+    }
+    req.recognitionLevel = .accurate
+    try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+    print("\(URL(fileURLWithPath: path).lastPathComponent) \(w)x\(h) rgb=(\(avg)) lum_std=\(std) text=\(texts)")
+}
+'''
+    script = out / "_ocr.swift"
+    script.write_text(swift_src)
+    r = sh(["xcrun", "swift", script, *[str(s) for s in shots]])
+    script.unlink(missing_ok=True)
+    (out / "screens.txt").write_text((r.stdout + r.stderr).strip() + "\n")
 
 
 def disasm_crash(app: Path, out: Path):
