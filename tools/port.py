@@ -1072,6 +1072,36 @@ def patch_login_gate(p: Path) -> dict:
     return {"patched": hex(patch_off)}
 
 
+def patch_login_page_gate(p: Path) -> dict:
+    """Bypass early unauthenticated LoginPage gate (0x1029aaed4 / 0x1029aafc8) so Studio skips LoginPage."""
+    d = bytearray(p.read_bytes())
+    sec = next((s for s in macho_sections(bytes(d)) if s[:2] == ("__TEXT", "__text")), None)
+    if sec is None:
+        return {"error": "no __TEXT,__text"}
+    _, _, _, sz, off = sec
+    text = d[off:off + sz]
+    # str wzr, [x0, #0x20]; strb w3, [x0, #0x24]; stp x1, x2, [x0, #0x28]; mov x20, x0
+    pat1 = b"\x1f\x20\x00\xb9\x03\x90\x00\x39\x01\x88\x02\xa9\xf4\x03\x00\xaa"
+    hits1 = [i for i in range(0, len(text) - len(pat1) + 1, 4) if text[i:i + len(pat1)] == pat1]
+    if len(hits1) != 1:
+        return {"error": f"pat1 count={len(hits1)}"}
+    # +0x24 is tbnz w3, #0x0, +0x24 -> b +0x24
+    p1 = off + hits1[0] + 0x24
+    if d[p1:p1 + 4] != b"\x23\x01\x00\x37":
+        return {"error": f"unexpected insn at p1: {d[p1:p1 + 4].hex()}"}
+    d[p1:p1 + 4] = b"\x09\x00\x00\x14"
+    # ldrb w8, [x0, #0x24]; tbnz w8, #0x0, +0x34; mov x19, x0 -> b +0x34
+    pat2 = b"\x08\x90\x40\x39\xa8\x01\x00\x37\xf3\x03\x00\xaa"
+    hits2 = [i for i in range(0, len(text) - len(pat2) + 1, 4) if text[i:i + len(pat2)] == pat2]
+    patched = [hex(p1)]
+    if len(hits2) == 1:
+        p2 = off + hits2[0] + 4
+        d[p2:p2 + 4] = b"\x0d\x00\x00\x14"
+        patched.append(hex(p2))
+    p.write_bytes(bytes(d))
+    return {"patched": patched}
+
+
 def cmd_uikit(a):
     work = Path(a.work)
     app = w_app(work)
@@ -1216,7 +1246,8 @@ def cmd_uikit(a):
     info["dxt_cap"] = patch_dxt_cap(core)
     info["gpu_frame_max"] = patch_gpu_frame_max(core)
     info["login_gate"] = patch_login_gate(core)
-    log(f"uikit: login_gate={info['login_gate']}")
+    info["login_page_gate"] = patch_login_page_gate(core)
+    log(f"uikit: login_gate={info['login_gate']} login_page_gate={info['login_page_gate']}")
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).
