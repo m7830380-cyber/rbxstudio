@@ -468,6 +468,30 @@ def disasm_crash(app: Path, out: Path):
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
+                    # Targeted disassembly for unauthenticated LoginPage gate
+                    for tag, sa, ea in [
+                        ("fn_1029aaee8", 0x1029aaea0, 0x1029ab150),
+                        ("fn_1070ea548", 0x1070ea500, 0x1070ea600),
+                    ]:
+                        xref_lines.append(f"--- {tag} 0x{sa:x}..0x{ea:x}")
+                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                f"--start-address=0x{sa:x}", f"--stop-address=0x{ea:x}", core])
+                        xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                    for target_fn in (0x1029aaee8, 0x1021e37b0):
+                        t_callers = []
+                        for i, w in enumerate(insns):
+                            if (w & 0xfc000000) == 0x94000000:
+                                imm26 = w & 0x03ffffff
+                                if imm26 & 0x02000000:
+                                    imm26 -= 0x04000000
+                                if (t_va + i * 4) + (imm26 << 2) == target_fn:
+                                    t_callers.append(t_va + i * 4)
+                        xref_lines.append(f"--- target 0x{target_fn:x} bl_callers={len(t_callers)}")
+                        for cpc in t_callers[:6]:
+                            xref_lines.append(f"--- bl_caller 0x{cpc:x} -> 0x{target_fn:x}")
+                            r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                    f"--start-address=0x{cpc - 0x80:x}", f"--stop-address=0x{cpc + 0x40:x}", core])
+                            xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     hits = []
                     for i, w in enumerate(insns):
                         if (w & 0x9f000000) == 0x90000000:  # ADRP
