@@ -160,7 +160,7 @@ def main():
             ("screens.txt", 6000, True),
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
-            ("disasm.txt", 16000, False),
+            ("disasm.txt", 32000, False),
             ("roblox_clean.log", 16000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
@@ -265,8 +265,8 @@ def main():
             (out / "roblox_clean.log").write_text(
                 "=== FLOW ===\n" + "\n".join(flow[:200]) + "\n=== CLEAN ===\n" + "\n".join(clean[:300]) + "\n"
             )
-    except Exception:
-        pass
+    except Exception as e:
+        (out / "roblox_clean.log").write_text(f"roblox_clean error: {e!r}\n")
     time.sleep(5)
 
     crashes = []
@@ -471,6 +471,15 @@ def disasm_crash(app: Path, out: Path):
                                         if target_va in targets:
                                             hits.append((pc, targets[target_va]))
                                             break
+                    for label, a, b in (
+                        ("showLoginPageWidgets_area", 0x101cf2480, 0x101cf2700),
+                        ("handleNoLocalCredentials_pre", 0x10298e300, 0x10298e520),
+                        ("handleNoLocalCredentials_skip", 0x10298e800, 0x10298ea00),
+                    ):
+                        lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
+                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                f"--start-address=0x{a:x}", f"--stop-address=0x{b:x}", core])
+                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     for pc, label in hits[:15]:
                         lines.append(f"--- xref 0x{pc:x} -> {label}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
@@ -498,6 +507,15 @@ def disasm_crash(app: Path, out: Path):
                                         f"--start-address=0x{cpc - 0x50:x}", f"--stop-address=0x{cpc + 0x30:x}", core])
                                 lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                             break
+                    for label, a, b in (
+                        ("showLoginPageWidgets_area", 0x101cf2480, 0x101cf2700),
+                        ("handleNoLocalCredentials_pre", 0x10298e300, 0x10298e520),
+                        ("handleNoLocalCredentials_skip", 0x10298e800, 0x10298ea00),
+                    ):
+                        lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
+                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                f"--start-address=0x{a:x}", f"--stop-address=0x{b:x}", core])
+                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
         except Exception as e:
             lines.append(f"xref error: {e}")
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
