@@ -468,16 +468,20 @@ def disasm_crash(app: Path, out: Path):
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
-                    # Targeted disassembly for unauthenticated LoginPage gate
+                    # Targeted disassembly: function containing 0x1029aaea0, 0x1021e381c, and callers
+                    idx_ea0 = (0x1029aaea0 - t_va) // 4
+                    while idx_ea0 > 0 and insns[idx_ea0 - 1] != 0xd65f03c0:
+                        idx_ea0 -= 1
+                    fn_ea0 = t_va + idx_ea0 * 4
                     for tag, sa, ea in [
-                        ("fn_1029aaee8", 0x1029aaea0, 0x1029ab150),
-                        ("fn_1070ea548", 0x1070ea500, 0x1070ea600),
+                        (f"fn_1029aaea0_start_{fn_ea0:x}", fn_ea0, 0x1029aaec0),
+                        ("fn_1021e381c", 0x1021e381c, 0x1021e3960),
                     ]:
                         xref_lines.append(f"--- {tag} 0x{sa:x}..0x{ea:x}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
                                 f"--start-address=0x{sa:x}", f"--stop-address=0x{ea:x}", core])
                         xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    for target_fn in (0x1029aaee8, 0x1021e37b0):
+                    for target_fn in (fn_ea0, 0x10296e834):
                         t_callers = []
                         for i, w in enumerate(insns):
                             if (w & 0xfc000000) == 0x94000000:
