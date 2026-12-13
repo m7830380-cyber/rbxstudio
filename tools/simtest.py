@@ -439,16 +439,17 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"localPlaceFile",
-                    b"RobloxStudioAuth",
-                    b"showStartPageWidgets",
-                    b"showLoginPageWidgets",
-                    b"Studio Launch Intent is",
-                    b"login (automatic)",
-                    b"handleNoLocalCredentials",
-                    b"Is Studio Configured User Id Present",
-                    b"LoginPage",
-                    b"StartPage",
+                    b"localPlace",
+                    b"LocalPlace",
+                    b"openPlace",
+                    b"OpenPlace",
+                    b"rbxlx",
+                    b"IsUserLoggedIn",
+                    b"isAuthenticated",
+                    b"ShowStartPage",
+                    b"ShowLoginPage",
+                    b"showStartPage",
+                    b"showLoginPage",
                 ):
                     pos = s_off
                     while True:
@@ -459,22 +460,15 @@ def disasm_crash(app: Path, out: Path):
                         cstart = (cstart + 1) if cstart != -1 else s_off
                         cend = data.find(b"\x00", idx, s_off + s_sz)
                         va = s_va + (cstart - s_off)
-                        targets[va] = data[cstart:cend].decode(errors="replace")[:80]
+                        targets[va] = data[cstart:cend].decode(errors="replace")[:100]
                         pos = (cend + 1) if cend != -1 else (idx + len(needle))
                 xref_lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
+                for va, s in sorted(targets.items())[:80]:
+                    xref_lines.append(f"  str 0x{va:x}: {s}")
                 if targets:
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
-                    # Targeted disassembly: 0x10296e834 and 0x10298e83c
-                    for tag, sa, ea in [
-                        ("fn_10296e834", 0x10296e834, 0x10296e940),
-                        ("tail_10298e83c", 0x10298e83c, 0x10298e960),
-                    ]:
-                        xref_lines.append(f"--- {tag} 0x{sa:x}..0x{ea:x}")
-                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{sa:x}", f"--stop-address=0x{ea:x}", core])
-                        xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     hits = []
                     for i, w in enumerate(insns):
                         if (w & 0x9f000000) == 0x90000000:  # ADRP
