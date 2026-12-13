@@ -437,11 +437,11 @@ def disasm_crash(app: Path, out: Path):
                 s_va, s_sz, s_off = int(m_str.group(1), 16), int(m_str.group(2), 16), int(m_str.group(3))
                 targets = {}
                 for needle in (
-                    b"PageWidgetsManager::showLoginPageWidgets\x00",
-                    b"[FLog::PageWidgetsManager] showStartPageWidgets\x00",
-                    b"Is Studio Configured User Id Present:",
-                    b"LoginController::enterUserScopeAndFinishLoginImpl\x00",
-                    b"LoginController::handleNoLocalCredentials\x00",
+                    b"show login dialog\x00",
+                    b"login (automatic)\x00",
+                    b"Authenticated : ",
+                    b"StudioUnifiedLogin\x00",
+                    b"RBX::Studio::LoginDialog\x00",
                 ):
                     idx = data.find(needle, s_off, s_off + s_sz)
                     if idx != -1:
@@ -473,8 +473,7 @@ def disasm_crash(app: Path, out: Path):
                                             hits.append((pc, targets[target_va]))
                                             break
                     for label, a, b in (
-                        ("handleNoLocalCredentials_post", 0x10298ea00, 0x10298ec00),
-                        ("enterUserScopeAndFinishLoginImpl", 0x10297d8e4, 0x10297daa0),
+                        ("finishLoginImpl_target", 0x10296e148, 0x10296e280),
                     ):
                         lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
@@ -483,7 +482,7 @@ def disasm_crash(app: Path, out: Path):
                     for pc, label in hits[:15]:
                         lines.append(f"--- xref 0x{pc:x} -> {label}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{pc - 0x40:x}", f"--stop-address=0x{pc + 0x40:x}", core])
+                                f"--start-address=0x{pc - 0x80:x}", f"--stop-address=0x{pc + 0x100:x}", core])
                         lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     # Find function start for showStartPageWidgets and scan BL callers
                     for pc, label in hits:
