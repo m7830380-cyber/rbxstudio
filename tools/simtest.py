@@ -121,7 +121,7 @@ def main():
                 md.append(f"- {k}: `{res[k]}`")
         for name, limit, from_head in (
             ("screens.txt", 6000, True),
-            ("port_summary.txt", 8000, True),
+            ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
             ("disasm.txt", 4000, False),
             ("port.log", 4000, False),
@@ -239,7 +239,7 @@ def summarize_port_log(out: Path):
     seen = set()
     import re
     pat = re.compile(r"^(====|launcher:|alloc |malloc zone|stub msg|throw |NSAlert|metallib|newLibraryWith|"
-                     r"render pipeline|cb commit|cb completed|supportsFamily|supportsFeatureSet|setLayer:|"
+                     r"render pipeline|render encoder|cb commit|cb completed|supportsFamily|supportsFeatureSet|setLayer:|"
                      r"device |texture |heap |blit encoder|command buffer|=== fatal|uncaught |ignored |open )")
     for l in lines:
         if pat.search(l):
@@ -247,10 +247,10 @@ def summarize_port_log(out: Path):
             if key not in seen:
                 seen.add(key)
                 keep.append(l)
-    out_lines = [f"total lines: {len(lines)}, unique key lines: {len(keep)}", "--- HEAD (first 40 lines) ---"]
-    out_lines += lines[:40]
-    out_lines += ["--- KEY LINES ---"]
-    out_lines += keep[:160]
+    out_lines = [f"total lines: {len(lines)}, unique key lines: {len(keep)}", "--- KEY LINES ---"]
+    out_lines += keep[:200]
+    out_lines += ["--- HEAD (first 15 lines) ---"]
+    out_lines += lines[:15]
     (out / "port_summary.txt").write_text("\n".join(out_lines) + "\n")
 
 

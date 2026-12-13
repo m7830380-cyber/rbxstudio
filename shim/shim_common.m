@@ -735,6 +735,7 @@ static id shim_newtex_ios(id self, SEL _cmd, id desc, void *surf, NSUInteger pla
 static void shim_noop_1(id self, SEL _cmd, NSRange r) {}
 static void shim_noop_obj(id self, SEL _cmd, id o) {}
 static void shim_noop_tex(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level) {}
+static void shim_noop_uint(id self, SEL _cmd, NSUInteger v) {}
 static void add_noop(Class c, const char *sel, IMP imp, const char *types) {
     if (c && !class_getInstanceMethod(c, sel_registerName(sel))) class_addMethod(c, sel_registerName(sel), imp, types);
 }
@@ -1024,6 +1025,26 @@ static void patch_device(id dev) {
             add_noop(ec, "synchronizeTexture:slice:level:", (IMP)shim_noop_tex, "v@:@QQ");
             ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
             shim_log("blit encoder %s: managed sync calls are no-ops", class_getName(ec));
+        }
+        if (g_metal_sim && cb) {
+            id rpd = [[NSClassFromString(@"MTLRenderPassDescriptor") alloc] init];
+            id td = ((id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
+                NSClassFromString(@"MTLTextureDescriptor"),
+                sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, 4, 4, NO);
+            void *tex = td ? ((void *(*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("newTextureWithDescriptor:"), td) : NULL;
+            if (rpd && tex) {
+                id ca = ((id (*)(id, SEL))objc_msgSend)(rpd, sel_registerName("colorAttachments"));
+                id ca0 = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(ca, sel_registerName("objectAtIndexedSubscript:"), 0);
+                ((void (*)(id, SEL, id))objc_msgSend)(ca0, sel_registerName("setTexture:"), (__bridge id)tex);
+                id renc = ((id (*)(id, SEL, id))objc_msgSend)(cb, sel_registerName("renderCommandEncoderWithDescriptor:"), rpd);
+                if (renc) {
+                    Class rc = object_getClass(renc);
+                    swizzle_dev(rc, "setDepthClipMode:", (IMP)shim_noop_uint);
+                    ((void (*)(id, SEL))objc_msgSend)(renc, sel_registerName("endEncoding"));
+                    shim_log("render encoder %s: setDepthClipMode: -> no-op (sim)", class_getName(rc));
+                }
+            }
+            if (tex) CFRelease(tex);
         }
         if (q) CFRelease(q);
     }
