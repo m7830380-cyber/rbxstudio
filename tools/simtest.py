@@ -439,17 +439,9 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"localPlace",
-                    b"LocalPlace",
-                    b"openPlace",
-                    b"OpenPlace",
-                    b"rbxlx",
-                    b"IsUserLoggedIn",
-                    b"isAuthenticated",
-                    b"ShowStartPage",
-                    b"ShowLoginPage",
-                    b"showStartPage",
-                    b"showLoginPage",
+                    b"the *.rbxl or *.rbxlx place file",
+                    b"localPlaceFileName",
+                    b"PlaceOpener::openPlaceWithFilename",
                 ):
                     pos = s_off
                     while True:
