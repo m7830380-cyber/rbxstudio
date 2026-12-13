@@ -161,7 +161,7 @@ def main():
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
             ("disasm.txt", 16000, False),
-            ("roblox.log", 8000, True),
+            ("roblox.log", 16000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
             ("stderr.txt", 3000, False),
@@ -207,7 +207,21 @@ def main():
         env["SIMCTL_CHILD_" + k] = v
     res["env"] = child
     installed_app = sh(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "app"]).stdout.strip()
-    launch_args = ["-task", "Edit", "-localPlaceFile", f"{installed_app}/test_scene.rbxlx"]
+    data_dir = Path(sh(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"]).stdout.strip())
+    cs_dir = data_dir / "Library" / "Roblox" / "ClientSettings"
+    cs_dir.mkdir(parents=True, exist_ok=True)
+    (cs_dir / "ClientAppSettings.json").write_text(json.dumps({
+        "FLogLoginController": "7",
+        "FLogLoginPageExperiment": "7",
+        "FLogLoginPageStateMachine": "7",
+        "FLogPageWidgetsManager": "7",
+        "FLogPlaceSessionConfiguration": "7",
+        "FLogPlaceSessionTaskRegister": "7",
+        "FLogStudioMain": "7",
+        "FLogClientSettings": "7",
+        "FIntStudioLoginPageRolloutPercent": "0",
+    }, indent=2))
+    launch_args = ["-localPlaceFile", f"{installed_app}/test_scene.rbxlx"]
     start = time.time()
     r = sh(["xcrun", "simctl", "launch", "--terminate-running-process", f"--stdout={out / 'stdout.txt'}",
             f"--stderr={out / 'stderr.txt'}", udid, BUNDLE_ID, *launch_args], env=env)
