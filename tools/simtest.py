@@ -439,18 +439,16 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"LoginPageOpenTime",
-                    b"Authenticated : ",
+                    b"localPlaceFile",
+                    b"RobloxStudioAuth",
                     b"showStartPageWidgets",
                     b"showLoginPageWidgets",
                     b"Studio Launch Intent is",
                     b"login (automatic)",
                     b"handleNoLocalCredentials",
                     b"Is Studio Configured User Id Present",
-                    b"-localPlaceFile",
-                    b"sabuiltin_LoginPage",
-                    b"openLocalPlace",
-                    b"isAuthenticated",
+                    b"LoginPage",
+                    b"StartPage",
                 ):
                     pos = s_off
                     while True:
@@ -468,34 +466,15 @@ def disasm_crash(app: Path, out: Path):
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
-                    # Targeted disassembly: function containing 0x1029aaea0, 0x1021e381c, and callers
-                    idx_ea0 = (0x1029aaea0 - t_va) // 4
-                    while idx_ea0 > 0 and insns[idx_ea0 - 1] != 0xd65f03c0:
-                        idx_ea0 -= 1
-                    fn_ea0 = t_va + idx_ea0 * 4
+                    # Targeted disassembly: 0x10296e834 and 0x10298e83c
                     for tag, sa, ea in [
-                        (f"fn_1029aaea0_start_{fn_ea0:x}", fn_ea0, 0x1029aaec0),
-                        ("fn_1021e381c", 0x1021e381c, 0x1021e3960),
+                        ("fn_10296e834", 0x10296e834, 0x10296e940),
+                        ("tail_10298e83c", 0x10298e83c, 0x10298e960),
                     ]:
                         xref_lines.append(f"--- {tag} 0x{sa:x}..0x{ea:x}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
                                 f"--start-address=0x{sa:x}", f"--stop-address=0x{ea:x}", core])
                         xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    for target_fn in (fn_ea0, 0x10296e834):
-                        t_callers = []
-                        for i, w in enumerate(insns):
-                            if (w & 0xfc000000) == 0x94000000:
-                                imm26 = w & 0x03ffffff
-                                if imm26 & 0x02000000:
-                                    imm26 -= 0x04000000
-                                if (t_va + i * 4) + (imm26 << 2) == target_fn:
-                                    t_callers.append(t_va + i * 4)
-                        xref_lines.append(f"--- target 0x{target_fn:x} bl_callers={len(t_callers)}")
-                        for cpc in t_callers[:6]:
-                            xref_lines.append(f"--- bl_caller 0x{cpc:x} -> 0x{target_fn:x}")
-                            r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                    f"--start-address=0x{cpc - 0x80:x}", f"--stop-address=0x{cpc + 0x40:x}", core])
-                            xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     hits = []
                     for i, w in enumerate(insns):
                         if (w & 0x9f000000) == 0x90000000:  # ADRP
