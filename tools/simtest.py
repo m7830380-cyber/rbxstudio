@@ -257,9 +257,14 @@ def main():
         if rbx_logs:
             raw = rbx_logs[-1].read_text(errors="replace")
             (out / "roblox.log").write_text(raw[:24000])
-            skip = ("Redundant Flag ID:", "mi_option_", "PlaceManager in histogram map")
+            skip = ("Redundant Flag ID:", "mi_option_", "PlaceManager in histogram map",
+                    "No Logging CategoryFilter", "No Telemetry CategoryFilter")
             clean = [l for l in raw.splitlines() if not any(s in l for s in skip)]
-            (out / "roblox_clean.log").write_text("\n".join(clean[:400]) + "\n")
+            flow_re = re.compile(r"Login|PageWidgets|KeyValueStorage|PlaceSession|StudioMain|EditFile|DataModel|StartPage|Cookie|UserId|Auth|Account|OpenPlace", re.I)
+            flow = [l for l in raw.splitlines() if flow_re.search(l) and "Redundant Flag ID:" not in l]
+            (out / "roblox_clean.log").write_text(
+                "=== FLOW ===\n" + "\n".join(flow[:200]) + "\n=== CLEAN ===\n" + "\n".join(clean[:300]) + "\n"
+            )
     except Exception:
         pass
     time.sleep(5)
@@ -433,14 +438,14 @@ def disasm_crash(app: Path, out: Path):
                 for needle in (
                     b"PageWidgetsManager::showLoginPageWidgets\x00",
                     b"[FLog::PageWidgetsManager] showStartPageWidgets\x00",
-                    b"Is Studio Configured User Id Present: %s\x00",
-                    b"[FLog::LoginController] Empty Security cookie from secure storage\x00",
+                    b"Is Studio Configured User Id Present:",
+                    b"LoginController::enterUserScopeAndFinishLoginImpl\x00",
                     b"LoginController::handleNoLocalCredentials\x00",
                 ):
                     idx = data.find(needle, s_off, s_off + s_sz)
                     if idx != -1:
                         va = s_va + (idx - s_off)
-                        targets[va] = needle[:-1].decode()
+                        targets[va] = needle.rstrip(b"\x00").decode(errors="replace")
                 if targets:
                     lines.append("### Login/StartPage xrefs")
                     pages = {va & ~0xfff for va in targets}
@@ -471,6 +476,28 @@ def disasm_crash(app: Path, out: Path):
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
                                 f"--start-address=0x{pc - 0x40:x}", f"--stop-address=0x{pc + 0x40:x}", core])
                         lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                    # Find function start for showStartPageWidgets and scan BL callers
+                    for pc, label in hits:
+                        if "showStartPageWidgets" in label:
+                            f_idx = (pc - t_va) // 4
+                            while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
+                                f_idx -= 1
+                            fn_va = t_va + f_idx * 4
+                            lines.append(f"--- showStartPageWidgets fn=0x{fn_va:x} callers:")
+                            callers = []
+                            for i, w in enumerate(insns):
+                                if (w & 0xfc000000) == 0x94000000:
+                                    imm26 = w & 0x03ffffff
+                                    if imm26 & 0x02000000:
+                                        imm26 -= 0x04000000
+                                    if (t_va + i * 4) + (imm26 << 2) == fn_va:
+                                        callers.append(t_va + i * 4)
+                            for cpc in callers[:8]:
+                                lines.append(f"--- caller 0x{cpc:x} -> showStartPageWidgets")
+                                r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                        f"--start-address=0x{cpc - 0x50:x}", f"--stop-address=0x{cpc + 0x30:x}", core])
+                                lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                            break
         except Exception as e:
             lines.append(f"xref error: {e}")
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
