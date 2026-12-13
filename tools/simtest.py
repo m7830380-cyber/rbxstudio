@@ -160,7 +160,7 @@ def main():
             ("screens.txt", 6000, True),
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
-            ("disasm.txt", 8000, False),
+            ("disasm.txt", 16000, False),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
             ("stderr.txt", 3000, False),
@@ -376,19 +376,21 @@ def disasm_crash(app: Path, out: Path):
     core = app / "RobloxStudioCore"
     if core.exists():
         syms = sh(["nm", "-m", core]).stdout
-        pat = re.compile(r"__Zn[wa]m|__Zd[la]Pv|\b_(malloc|free|realloc|calloc|posix_memalign|malloc_size)\b"
-                         r"|mi_malloc|mi_free|je_malloc|tc_malloc|rpmalloc|snmalloc")
-        hits = [l for l in syms.splitlines() if pat.search(l)]
-        lines += ["### allocator symbols in RobloxStudioCore", *hits[:200]]
+        spat = re.compile(r"LoginPage|StartPage|CommandLine|localPlaceFile|openPlace|ClientAppSettings", re.I)
+        shits = [l for l in syms.splitlines() if spat.search(l)]
+        if shits:
+            import subprocess
+            cf = subprocess.run(["xcrun", "c++filt"], input="\n".join(shits[:150]), text=True, capture_output=True)
+            lines += ["### Studio symbols (Login/StartPage/CLI)", *(cf.stdout.splitlines() if cf.returncode == 0 else shits[:150])]
         strs = sh(["strings", "-n", "3", core]).stdout.splitlines()
-        cpat = re.compile(r"(localPlaceFile|^-task$|skipLogin|disableLogin|bypassLogin|noLogin|offline|"
-                          r"LoginPage|StartPage|RequireLogin|AllowGuest|AuthService|AuthenticationService|"
-                          r"Cookie|ClientAppSettings)", re.I)
-        chits = [l for l in strs if cpat.search(l) and len(l) < 160]
-        lines += ["### CLI / login strings in RobloxStudioCore", *sorted(set(chits))[:120]]
-        opt_pat = re.compile(r"^-[a-zA-Z][a-zA-Z0-9_-]{1,35}$")
+        lpat = re.compile(r"(LoginPage|SkipLogin|DisableLogin|BypassLogin|NoLogin|RequireLogin|"
+                          r"AllowGuest|StartPage|localPlaceFile|ClientAppSettings|StudioOffline|"
+                          r"ForceLogin|ShowLogin)", re.I)
+        lhits = [l for l in strs if lpat.search(l) and len(l) < 160]
+        lines += ["### Login/StartPage/Settings strings", *sorted(set(lhits))[:150]]
+        opt_pat = re.compile(r"^-[a-z][a-zA-Z0-9_-]{2,35}$")
         ohits = [l for l in strs if opt_pat.match(l)]
-        lines += ["### CLI flag-like strings", *sorted(set(ohits))[:120]]
+        lines += ["### Lowercase CLI flag-like strings", *sorted(set(ohits))[:200]]
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
     if rbxls:
         lines += ["### bundled rbxl files", *rbxls[:40]]
