@@ -1053,6 +1053,25 @@ def symbol_set(paths) -> set:
     return out
 
 
+def patch_login_gate(p: Path) -> dict:
+    """Bypass LoginController::handleNoLocalCredentials branch so Studio proceeds without stored cookies."""
+    d = bytearray(p.read_bytes())
+    sec = next((s for s in macho_sections(bytes(d)) if s[:2] == ("__TEXT", "__text")), None)
+    if sec is None:
+        return {"error": "no __TEXT,__text"}
+    _, _, _, sz, off = sec
+    # orr w23, w20, w21; tbz w23, #0x0, +0xc; mov w21, #0x1; b +0x398
+    pat = b"\x97\x02\x15\x2a\x77\x00\x00\x36\x35\x00\x80\x52\xe6\x00\x00\x14"
+    text = d[off:off + sz]
+    hits = [i for i in range(0, len(text) - len(pat) + 1, 4) if text[i:i + len(pat)] == pat]
+    if len(hits) != 1:
+        return {"error": f"pattern count={len(hits)}"}
+    patch_off = off + hits[0] + 4
+    d[patch_off:patch_off + 4] = b"\x1f\x20\x03\xd5"  # nop
+    p.write_bytes(bytes(d))
+    return {"patched": hex(patch_off)}
+
+
 def cmd_uikit(a):
     work = Path(a.work)
     app = w_app(work)
@@ -1196,6 +1215,7 @@ def cmd_uikit(a):
     info["crash_reporter"] = patch_crash_reporter(core, text_vm)
     info["dxt_cap"] = patch_dxt_cap(core)
     info["gpu_frame_max"] = patch_gpu_frame_max(core)
+    info["login_gate"] = patch_login_gate(core)
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).

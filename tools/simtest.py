@@ -18,6 +18,7 @@ It never fails the job: the result is data for the next fix.
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import os
 import plistlib
@@ -472,9 +473,8 @@ def disasm_crash(app: Path, out: Path):
                                             hits.append((pc, targets[target_va]))
                                             break
                     for label, a, b in (
-                        ("showLoginPageWidgets_area", 0x101cf2480, 0x101cf2700),
-                        ("handleNoLocalCredentials_pre", 0x10298e300, 0x10298e520),
-                        ("handleNoLocalCredentials_skip", 0x10298e800, 0x10298ea00),
+                        ("handleNoLocalCredentials_post", 0x10298ea00, 0x10298ec00),
+                        ("enterUserScopeAndFinishLoginImpl", 0x10297d8e4, 0x10297daa0),
                     ):
                         lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
@@ -508,9 +508,8 @@ def disasm_crash(app: Path, out: Path):
                                 lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                             break
                     for label, a, b in (
-                        ("showLoginPageWidgets_area", 0x101cf2480, 0x101cf2700),
-                        ("handleNoLocalCredentials_pre", 0x10298e300, 0x10298e520),
-                        ("handleNoLocalCredentials_skip", 0x10298e800, 0x10298ea00),
+                        ("handleNoLocalCredentials_post", 0x10298ea00, 0x10298ec00),
+                        ("enterUserScopeAndFinishLoginImpl", 0x10297d8e4, 0x10297daa0),
                     ):
                         lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
