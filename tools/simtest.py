@@ -161,7 +161,7 @@ def main():
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
             ("disasm.txt", 16000, False),
-            ("roblox.log", 16000, True),
+            ("roblox_clean.log", 16000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
             ("stderr.txt", 3000, False),
@@ -255,7 +255,11 @@ def main():
         rbx_logs = sorted((data_dir / "Library" / "Logs" / "Roblox").glob("*.log"),
                           key=lambda p: p.stat().st_mtime) if (data_dir / "Library" / "Logs" / "Roblox").exists() else []
         if rbx_logs:
-            (out / "roblox.log").write_text(rbx_logs[-1].read_text(errors="replace")[:24000])
+            raw = rbx_logs[-1].read_text(errors="replace")
+            (out / "roblox.log").write_text(raw[:24000])
+            skip = ("Redundant Flag ID:", "mi_option_", "PlaceManager in histogram map")
+            clean = [l for l in raw.splitlines() if not any(s in l for s in skip)]
+            (out / "roblox_clean.log").write_text("\n".join(clean[:400]) + "\n")
     except Exception:
         pass
     time.sleep(5)
@@ -416,6 +420,59 @@ def disasm_crash(app: Path, out: Path):
         opt_pat = re.compile(r"^-[a-z][a-zA-Z]{4,35}$")
         ohits = [l for l in strs if opt_pat.match(l) and not re.match(r"^-[a-z][a-zA-Z]{3}$", l)]
         lines += ["### Real CLI flags", *sorted(set(ohits))[:200]]
+        try:
+            import struct
+            data = core.read_bytes()
+            lc = sh(["otool", "-l", core]).stdout
+            m_txt = re.search(r"sectname __text\s+segname __TEXT\s+addr 0x([0-9a-f]+)\s+size 0x([0-9a-f]+)\s+offset (\d+)", lc)
+            m_str = re.search(r"sectname __cstring\s+segname __TEXT\s+addr 0x([0-9a-f]+)\s+size 0x([0-9a-f]+)\s+offset (\d+)", lc)
+            if m_txt and m_str:
+                t_va, t_sz, t_off = int(m_txt.group(1), 16), int(m_txt.group(2), 16), int(m_txt.group(3))
+                s_va, s_sz, s_off = int(m_str.group(1), 16), int(m_str.group(2), 16), int(m_str.group(3))
+                targets = {}
+                for needle in (
+                    b"PageWidgetsManager::showLoginPageWidgets\x00",
+                    b"[FLog::PageWidgetsManager] showStartPageWidgets\x00",
+                    b"Is Studio Configured User Id Present: %s\x00",
+                    b"[FLog::LoginController] Empty Security cookie from secure storage\x00",
+                    b"LoginController::handleNoLocalCredentials\x00",
+                ):
+                    idx = data.find(needle, s_off, s_off + s_sz)
+                    if idx != -1:
+                        va = s_va + (idx - s_off)
+                        targets[va] = needle[:-1].decode()
+                if targets:
+                    lines.append("### Login/StartPage xrefs")
+                    pages = {va & ~0xfff for va in targets}
+                    text_bytes = data[t_off:t_off + t_sz]
+                    insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
+                    hits = []
+                    for i, w in enumerate(insns):
+                        if (w & 0x9f000000) == 0x90000000:  # ADRP
+                            rd = w & 0x1f
+                            immlo = (w >> 29) & 0x3
+                            immhi = (w >> 5) & 0x7ffff
+                            imm = (immhi << 2) | immlo
+                            if imm & 0x100000:
+                                imm -= 0x200000
+                            pc = t_va + i * 4
+                            page = (pc & ~0xfff) + (imm << 12)
+                            if page in pages:
+                                for j in range(1, min(5, len(insns) - i)):
+                                    w2 = insns[i + j]
+                                    if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
+                                        off12 = (w2 >> 10) & 0xfff
+                                        target_va = page + off12
+                                        if target_va in targets:
+                                            hits.append((pc, targets[target_va]))
+                                            break
+                    for pc, label in hits[:15]:
+                        lines.append(f"--- xref 0x{pc:x} -> {label}")
+                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                f"--start-address=0x{pc - 0x40:x}", f"--stop-address=0x{pc + 0x40:x}", core])
+                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+        except Exception as e:
+            lines.append(f"xref error: {e}")
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
     if rbxls:
         lines += ["### bundled rbxl files", *rbxls[:40]]
