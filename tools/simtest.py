@@ -241,7 +241,7 @@ def main():
         rbx_logs = sorted((data_dir / "Library" / "Logs" / "Roblox").glob("*.log"),
                           key=lambda p: p.stat().st_mtime) if (data_dir / "Library" / "Logs" / "Roblox").exists() else []
         if rbx_logs:
-            (out / "roblox.log").write_text(rbx_logs[-1].read_text(errors="replace")[-16000:])
+            (out / "roblox.log").write_text(rbx_logs[-1].read_text(errors="replace")[:24000])
     except Exception:
         pass
     time.sleep(5)
@@ -396,8 +396,11 @@ def disasm_crash(app: Path, out: Path):
                           r".*(Flag|Enable|Disable|Skip|Bypass|Force|Require|Allow|Rollout|Percent|Gate|Cookie)", re.I)
         lhits = [l for l in strs if lpat.search(l) and len(l) < 120]
         lines += ["### Auth/Login/StartPage gate strings", *sorted(set(lhits))[:150]]
-        opt_pat = re.compile(r"^-[a-z][a-zA-Z]{3,35}$")
-        ohits = [l for l in strs if opt_pat.match(l)]
+        cpat = re.compile(r"ClientAppSettings|ClientSettings|LoginPageWidget|LoginController|showStartPage|showLogin", re.I)
+        chits = [l for l in strs if cpat.search(l) and len(l) < 160]
+        lines += ["### ClientSettings/Login strings", *sorted(set(chits))[:150]]
+        opt_pat = re.compile(r"^-[a-z][a-zA-Z]{4,35}$")
+        ohits = [l for l in strs if opt_pat.match(l) and not re.match(r"^-[a-z][a-zA-Z]{3}$", l)]
         lines += ["### Real CLI flags", *sorted(set(ohits))[:200]]
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
     if rbxls:
