@@ -437,18 +437,23 @@ def disasm_crash(app: Path, out: Path):
                 s_va, s_sz, s_off = int(m_str.group(1), 16), int(m_str.group(2), 16), int(m_str.group(3))
                 targets = {}
                 for needle in (
-                    b"show login dialog\x00",
-                    b"login (automatic)\x00",
+                    b"LoginPageOpenTime",
                     b"Authenticated : ",
-                    b"StudioUnifiedLogin\x00",
-                    b"RBX::Studio::LoginDialog\x00",
+                    b"showStartPageWidgets",
+                    b"showLoginPageWidgets",
+                    b"Studio Launch Intent is",
+                    b"login (automatic)",
+                    b"handleNoLocalCredentials",
                 ):
                     idx = data.find(needle, s_off, s_off + s_sz)
                     if idx != -1:
-                        va = s_va + (idx - s_off)
-                        targets[va] = needle.rstrip(b"\x00").decode(errors="replace")
+                        cstart = data.rfind(b"\x00", s_off, idx)
+                        cstart = (cstart + 1) if cstart != -1 else s_off
+                        cend = data.find(b"\x00", idx, s_off + s_sz)
+                        va = s_va + (cstart - s_off)
+                        targets[va] = data[cstart:cend].decode(errors="replace")[:80]
+                lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
                 if targets:
-                    lines.append("### Login/StartPage xrefs")
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
@@ -464,7 +469,7 @@ def disasm_crash(app: Path, out: Path):
                             pc = t_va + i * 4
                             page = (pc & ~0xfff) + (imm << 12)
                             if page in pages:
-                                for j in range(1, min(5, len(insns) - i)):
+                                for j in range(1, min(16, len(insns) - i)):
                                     w2 = insns[i + j]
                                     if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
                                         off12 = (w2 >> 10) & 0xfff
