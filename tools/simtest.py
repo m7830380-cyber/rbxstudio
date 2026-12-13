@@ -448,6 +448,9 @@ def disasm_crash(app: Path, out: Path):
                     b"handleNoLocalCredentials",
                     b"Is Studio Configured User Id Present",
                     b"-localPlaceFile",
+                    b"sabuiltin_LoginPage",
+                    b"openLocalPlace",
+                    b"isAuthenticated",
                 ):
                     pos = s_off
                     while True:
@@ -486,18 +489,22 @@ def disasm_crash(app: Path, out: Path):
                                             hits.append((pc, targets[target_va]))
                                             break
                     xref_lines.append(f"hits={len(hits)}")
-                    for pc, label in hits[:25]:
+                    for pc, label in hits[:40]:
                         xref_lines.append(f"--- xref 0x{pc:x} -> {label}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
                                 f"--start-address=0x{pc - 0x60:x}", f"--stop-address=0x{pc + 0x80:x}", core])
                         xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    # Find function start for showStartPageWidgets and scan BL callers
+                    # Find function start for key functions and scan BL callers
+                    seen_fns = set()
                     for pc, label in hits:
-                        if "showStartPageWidgets" in label or "showLoginPageWidgets" in label:
+                        if any(k in label for k in ("showStartPageWidgets", "showLoginPageWidgets", "Studio Launch Intent is", "Authenticated : YES")):
                             f_idx = (pc - t_va) // 4
                             while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
                                 f_idx -= 1
                             fn_va = t_va + f_idx * 4
+                            if fn_va in seen_fns:
+                                continue
+                            seen_fns.add(fn_va)
                             xref_lines.append(f"--- {label} fn=0x{fn_va:x} callers:")
                             callers = []
                             for i, w in enumerate(insns):
@@ -507,10 +514,11 @@ def disasm_crash(app: Path, out: Path):
                                         imm26 -= 0x04000000
                                     if (t_va + i * 4) + (imm26 << 2) == fn_va:
                                         callers.append(t_va + i * 4)
+                            xref_lines.append(f"caller_count={len(callers)}")
                             for cpc in callers[:8]:
                                 xref_lines.append(f"--- caller 0x{cpc:x} -> {label}")
                                 r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                        f"--start-address=0x{cpc - 0x60:x}", f"--stop-address=0x{cpc + 0x30:x}", core])
+                                        f"--start-address=0x{cpc - 0x80:x}", f"--stop-address=0x{cpc + 0x40:x}", core])
                                 xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                 (out / "xrefs.txt").write_text("\n".join(xref_lines) + "\n")
         except Exception as e:
