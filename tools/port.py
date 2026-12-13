@@ -1216,6 +1216,7 @@ def cmd_uikit(a):
     info["dxt_cap"] = patch_dxt_cap(core)
     info["gpu_frame_max"] = patch_gpu_frame_max(core)
     info["login_gate"] = patch_login_gate(core)
+    log(f"uikit: login_gate={info['login_gate']}")
     # Studio's allocator is mimalloc, which replaces malloc/free through __interpose. In the Mac
     # build it is a launch-time dependency of the executable; now that Studio is dlopened, the
     # launcher must link it so its interposes cover every image (else Qt frees mi_malloc memory).

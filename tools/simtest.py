@@ -162,6 +162,7 @@ def main():
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
             ("disasm.txt", 32000, False),
+            ("xrefs.txt", 64000, True),
             ("roblox_clean.log", 16000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
@@ -436,6 +437,7 @@ def disasm_crash(app: Path, out: Path):
                 t_va, t_sz, t_off = int(m_txt.group(1), 16), int(m_txt.group(2), 16), int(m_txt.group(3))
                 s_va, s_sz, s_off = int(m_str.group(1), 16), int(m_str.group(2), 16), int(m_str.group(3))
                 targets = {}
+                xref_lines = []
                 for needle in (
                     b"LoginPageOpenTime",
                     b"Authenticated : ",
@@ -444,15 +446,21 @@ def disasm_crash(app: Path, out: Path):
                     b"Studio Launch Intent is",
                     b"login (automatic)",
                     b"handleNoLocalCredentials",
+                    b"Is Studio Configured User Id Present",
+                    b"-localPlaceFile",
                 ):
-                    idx = data.find(needle, s_off, s_off + s_sz)
-                    if idx != -1:
+                    pos = s_off
+                    while True:
+                        idx = data.find(needle, pos, s_off + s_sz)
+                        if idx == -1:
+                            break
                         cstart = data.rfind(b"\x00", s_off, idx)
                         cstart = (cstart + 1) if cstart != -1 else s_off
                         cend = data.find(b"\x00", idx, s_off + s_sz)
                         va = s_va + (cstart - s_off)
                         targets[va] = data[cstart:cend].decode(errors="replace")[:80]
-                lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
+                        pos = (cend + 1) if cend != -1 else (idx + len(needle))
+                xref_lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
                 if targets:
                     pages = {va & ~0xfff for va in targets}
                     text_bytes = data[t_off:t_off + t_sz]
@@ -477,26 +485,20 @@ def disasm_crash(app: Path, out: Path):
                                         if target_va in targets:
                                             hits.append((pc, targets[target_va]))
                                             break
-                    for label, a, b in (
-                        ("finishLoginImpl_target", 0x10296e148, 0x10296e280),
-                    ):
-                        lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
+                    xref_lines.append(f"hits={len(hits)}")
+                    for pc, label in hits[:25]:
+                        xref_lines.append(f"--- xref 0x{pc:x} -> {label}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{a:x}", f"--stop-address=0x{b:x}", core])
-                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    for pc, label in hits[:15]:
-                        lines.append(f"--- xref 0x{pc:x} -> {label}")
-                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{pc - 0x80:x}", f"--stop-address=0x{pc + 0x100:x}", core])
-                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                                f"--start-address=0x{pc - 0x60:x}", f"--stop-address=0x{pc + 0x80:x}", core])
+                        xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     # Find function start for showStartPageWidgets and scan BL callers
                     for pc, label in hits:
-                        if "showStartPageWidgets" in label:
+                        if "showStartPageWidgets" in label or "showLoginPageWidgets" in label:
                             f_idx = (pc - t_va) // 4
                             while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
                                 f_idx -= 1
                             fn_va = t_va + f_idx * 4
-                            lines.append(f"--- showStartPageWidgets fn=0x{fn_va:x} callers:")
+                            xref_lines.append(f"--- {label} fn=0x{fn_va:x} callers:")
                             callers = []
                             for i, w in enumerate(insns):
                                 if (w & 0xfc000000) == 0x94000000:
@@ -506,19 +508,11 @@ def disasm_crash(app: Path, out: Path):
                                     if (t_va + i * 4) + (imm26 << 2) == fn_va:
                                         callers.append(t_va + i * 4)
                             for cpc in callers[:8]:
-                                lines.append(f"--- caller 0x{cpc:x} -> showStartPageWidgets")
+                                xref_lines.append(f"--- caller 0x{cpc:x} -> {label}")
                                 r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                        f"--start-address=0x{cpc - 0x50:x}", f"--stop-address=0x{cpc + 0x30:x}", core])
-                                lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                            break
-                    for label, a, b in (
-                        ("handleNoLocalCredentials_post", 0x10298ea00, 0x10298ec00),
-                        ("enterUserScopeAndFinishLoginImpl", 0x10297d8e4, 0x10297daa0),
-                    ):
-                        lines.append(f"--- {label} 0x{a:x}..0x{b:x}")
-                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{a:x}", f"--stop-address=0x{b:x}", core])
-                        lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                                        f"--start-address=0x{cpc - 0x60:x}", f"--stop-address=0x{cpc + 0x30:x}", core])
+                                xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                (out / "xrefs.txt").write_text("\n".join(xref_lines) + "\n")
         except Exception as e:
             lines.append(f"xref error: {e}")
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
