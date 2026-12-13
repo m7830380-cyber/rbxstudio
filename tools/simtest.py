@@ -161,6 +161,7 @@ def main():
             ("port_summary.txt", 16000, True),
             ("sample.txt", 5000, True),
             ("disasm.txt", 16000, False),
+            ("roblox.log", 8000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
             ("stderr.txt", 3000, False),
@@ -235,6 +236,14 @@ def main():
         sh(["xcrun", "simctl", "terminate", udid, BUNDLE_ID])
     else:
         res["result"] = f"exited after ~{round(alive_until)}s"
+    try:
+        data_dir = Path(sh(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"]).stdout.strip())
+        rbx_logs = sorted((data_dir / "Library" / "Logs" / "Roblox").glob("*.log"),
+                          key=lambda p: p.stat().st_mtime) if (data_dir / "Library" / "Logs" / "Roblox").exists() else []
+        if rbx_logs:
+            (out / "roblox.log").write_text(rbx_logs[-1].read_text(errors="replace")[-16000:])
+    except Exception:
+        pass
     time.sleep(5)
 
     crashes = []
@@ -383,14 +392,13 @@ def disasm_crash(app: Path, out: Path):
             cf = subprocess.run(["xcrun", "c++filt"], input="\n".join(shits[:150]), text=True, capture_output=True)
             lines += ["### Studio symbols (Login/StartPage/CLI)", *(cf.stdout.splitlines() if cf.returncode == 0 else shits[:150])]
         strs = sh(["strings", "-n", "3", core]).stdout.splitlines()
-        lpat = re.compile(r"(LoginPage|SkipLogin|DisableLogin|BypassLogin|NoLogin|RequireLogin|"
-                          r"AllowGuest|StartPage|localPlaceFile|ClientAppSettings|StudioOffline|"
-                          r"ForceLogin|ShowLogin)", re.I)
-        lhits = [l for l in strs if lpat.search(l) and len(l) < 160]
-        lines += ["### Login/StartPage/Settings strings", *sorted(set(lhits))[:150]]
-        opt_pat = re.compile(r"^-[a-z][a-zA-Z0-9_-]{2,35}$")
+        lpat = re.compile(r"(Login|Auth|StartPage|PlaceSession|AllowGuest|Offline|SkipLogin|BypassLogin)"
+                          r".*(Flag|Enable|Disable|Skip|Bypass|Force|Require|Allow|Rollout|Percent|Gate|Cookie)", re.I)
+        lhits = [l for l in strs if lpat.search(l) and len(l) < 120]
+        lines += ["### Auth/Login/StartPage gate strings", *sorted(set(lhits))[:150]]
+        opt_pat = re.compile(r"^-[a-z][a-zA-Z]{3,35}$")
         ohits = [l for l in strs if opt_pat.match(l)]
-        lines += ["### Lowercase CLI flag-like strings", *sorted(set(ohits))[:200]]
+        lines += ["### Real CLI flags", *sorted(set(ohits))[:200]]
     rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
     if rbxls:
         lines += ["### bundled rbxl files", *rbxls[:40]]
