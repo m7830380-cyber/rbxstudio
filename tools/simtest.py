@@ -59,6 +59,43 @@ def make_sim_app(src: Path, dst: Path) -> dict:
     pl["CFBundleSupportedPlatforms"] = ["iPhoneSimulator"]
     pl["DTPlatformName"] = "iphonesimulator"
     (dst / "Info.plist").write_bytes(plistlib.dumps(pl))
+    (dst / "test_scene.rbxlx").write_text(
+        '<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">\n'
+        '  <External>null</External>\n  <External>nil</External>\n'
+        '  <Item class="Workspace" referent="RBX0">\n'
+        '    <Properties><string name="Name">Workspace</string><Ref name="CurrentCamera">RBX1</Ref></Properties>\n'
+        '    <Item class="Camera" referent="RBX1">\n'
+        '      <Properties><string name="Name">Camera</string>\n'
+        '        <CoordinateFrame name="CFrame"><X>0</X><Y>12</Y><Z>24</Z>'
+        '<R00>1</R00><R01>0</R01><R02>0</R02>'
+        '<R10>0</R10><R11>0.9284767</R11><R12>0.3713907</R12>'
+        '<R20>0</R20><R21>-0.3713907</R21><R22>0.9284767</R22></CoordinateFrame>\n'
+        '        <float name="FieldOfView">70</float></Properties>\n'
+        '    </Item>\n'
+        '    <Item class="Part" referent="RBX2">\n'
+        '      <Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool>\n'
+        '        <Color3uint8 name="Color3uint8">4284703846</Color3uint8>\n'
+        '        <CoordinateFrame name="CFrame"><X>0</X><Y>-10</Y><Z>0</Z>'
+        '<R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12>'
+        '<R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>\n'
+        '        <Vector3 name="size"><X>512</X><Y>20</Y><Z>512</Z></Vector3></Properties>\n'
+        '    </Item>\n'
+        '    <Item class="Part" referent="RBX3">\n'
+        '      <Properties><string name="Name">ShowcasePart</string><bool name="Anchored">true</bool>\n'
+        '        <Color3uint8 name="Color3uint8">4294926336</Color3uint8>\n'
+        '        <CoordinateFrame name="CFrame"><X>0</X><Y>4</Y><Z>0</Z>'
+        '<R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12>'
+        '<R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>\n'
+        '        <Vector3 name="size"><X>8</X><Y>8</Y><Z>8</Z></Vector3></Properties>\n'
+        '    </Item>\n'
+        '  </Item>\n'
+        '  <Item class="Lighting" referent="RBX4">\n'
+        '    <Properties><string name="Name">Lighting</string><float name="Brightness">2</float></Properties>\n'
+        '  </Item>\n'
+        '</roblox>\n'
+    )
     exe = dst / pl["CFBundleExecutable"]
     # nested code first, the main executable last (as part of the bundle signature)
     for f in machos:
@@ -168,9 +205,11 @@ def main():
     for k, v in child.items():
         env["SIMCTL_CHILD_" + k] = v
     res["env"] = child
+    installed_app = sh(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "app"]).stdout.strip()
+    launch_args = ["-task", "Edit", "-localPlaceFile", f"{installed_app}/test_scene.rbxlx"]
     start = time.time()
     r = sh(["xcrun", "simctl", "launch", "--terminate-running-process", f"--stdout={out / 'stdout.txt'}",
-            f"--stderr={out / 'stderr.txt'}", udid, BUNDLE_ID], env=env)
+            f"--stderr={out / 'stderr.txt'}", udid, BUNDLE_ID, *launch_args], env=env)
     res["launch"] = (r.stdout + r.stderr).strip()[-2000:]
     shots = [3, 10, 25, 45, 70, 100, 140]
     alive_until = 0.0
@@ -341,6 +380,13 @@ def disasm_crash(app: Path, out: Path):
                          r"|mi_malloc|mi_free|je_malloc|tc_malloc|rpmalloc|snmalloc")
         hits = [l for l in syms.splitlines() if pat.search(l)]
         lines += ["### allocator symbols in RobloxStudioCore", *hits[:200]]
+        strs = sh(["strings", "-n", "5", core]).stdout
+        cpat = re.compile(r"(localPlaceFile|-task\b|skipLogin|disableLogin|LoginPage|StartPage|Baseplate)", re.I)
+        chits = [l for l in strs.splitlines() if cpat.search(l) and len(l) < 160]
+        lines += ["### CLI / login strings in RobloxStudioCore", *sorted(set(chits))[:80]]
+    rbxls = [str(p.relative_to(app)) for p in sorted(app.rglob("*.rbxl*")) if p.is_file()]
+    if rbxls:
+        lines += ["### bundled rbxl files", *rbxls[:40]]
     (out / "disasm.txt").write_text("\n".join(lines) + "\n")
 
 
