@@ -439,14 +439,13 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"show login dialog",
-                    b"Studio Launch Intent is ",
-                    b"Authenticated : ",
-                    b"localPlaceFile",
-                    b"Is Studio Configured User Id Present",
-                    b"Command line:",
-                    b"showStartPageWidgets",
-                    b"openPlaceWithFilename",
+                    b"LaunchIntent",
+                    b".rbxlx",
+                    b".rbxl",
+                    b"-task",
+                    b"openPlace",
+                    b"CookieKeyValueStorage",
+                    b"RobloxStudioAuth",
                 ):
                     pos = s_off
                     while True:
@@ -492,7 +491,11 @@ def disasm_crash(app: Path, out: Path):
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
                                 f"--start-address=0x{pc - 0x60:x}", f"--stop-address=0x{pc + 0x80:x}", core])
                         xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    # Find function start for key functions and scan BL callers
+                    # Dump argv parsing right after "Command line:" (0x100002f00..0x100003600)
+                    xref_lines.append("--- main argv parse 0x100002f00..0x100003600")
+                    r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                            "--start-address=0x100002f00", "--stop-address=0x100003600", core])
+                    xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("showStartPageWidgets", "show login dialog", "Studio Launch Intent is", "Authenticated : YES", "openPlaceWithFilename")):
