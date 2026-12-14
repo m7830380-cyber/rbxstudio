@@ -486,16 +486,59 @@ def disasm_crash(app: Path, out: Path):
                                             hits.append((pc, targets[target_va]))
                                             break
                     xref_lines.append(f"hits={len(hits)}")
-                    for pc, label in hits[:40]:
+                    # Dump targeted disassembly first so it is never truncated in simtest.md
+                    def disasm_range(title: str, start: int, stop: int):
+                        xref_lines.append(f"--- {title} 0x{start:x}..0x{stop:x}")
+                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
+                                f"--start-address=0x{start:x}", f"--stop-address=0x{stop:x}", core])
+                        pending = {}
+                        for l in r.stdout.splitlines():
+                            m = re.match(r"\s*([0-9a-f]+):\s+(.*)", l)
+                            if not m:
+                                continue
+                            pc_val = int(m.group(1), 16)
+                            idx_i = (pc_val - t_va) // 4
+                            note = ""
+                            if 0 <= idx_i < len(insns):
+                                w = insns[idx_i]
+                                if (w & 0x9f000000) == 0x90000000:
+                                    rd = w & 0x1f
+                                    immhi = (w >> 5) & 0x7ffff
+                                    immlo = (w >> 29) & 0x3
+                                    imm = (immhi << 2) | immlo
+                                    if imm & 0x100000:
+                                        imm -= 0x200000
+                                    pending[rd] = (pc_val & ~0xfff) + (imm << 12)
+                                elif (w & 0x7f800000) == 0x11000000:
+                                    rd = w & 0x1f
+                                    rn = (w >> 5) & 0x1f
+                                    imm12 = (w >> 10) & 0xfff
+                                    if (w >> 22) & 1:
+                                        imm12 <<= 12
+                                    if rn in pending:
+                                        tgt = pending[rn] + imm12
+                                        if cs_va <= tgt < cs_va + cs_sz:
+                                            off = cs_off + (tgt - cs_va)
+                                            end = raw.find(b"\x00", off, off + 120)
+                                            if end != -1:
+                                                s = raw[off:end].decode("utf-8", "replace")
+                                                note = f"  ; {s!r}"
+                                        pending[rd] = tgt
+                                else:
+                                    pending.pop(w & 0x1f, None)
+                            xref_lines.append(l + note)
+
+                    disasm_range("main argv parse", 0x100002e50, 0x100003700)
+                    disasm_range("show login dialog", 0x10299a600, 0x10299a900)
+                    disasm_range("Authenticated : YES (1)", 0x1029aaef0, 0x1029ab100)
+                    disasm_range("Authenticated : YES (2)", 0x1021e3700, 0x1021e3900)
+                    disasm_range("Studio Launch Intent", 0x1072a1180, 0x1072a1300)
+                    disasm_range("showStartPageWidgets", 0x101cf2880, 0x101cf2a80)
+                    for pc, label in hits[:15]:
                         xref_lines.append(f"--- xref 0x{pc:x} -> {label}")
                         r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{pc - 0x60:x}", f"--stop-address=0x{pc + 0x80:x}", core])
+                                f"--start-address=0x{pc - 0x40:x}", f"--stop-address=0x{pc + 0x40:x}", core])
                         xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
-                    # Dump argv parsing right after "Command line:" (0x100002f00..0x100003600)
-                    xref_lines.append("--- main argv parse 0x100002f00..0x100003600")
-                    r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                            "--start-address=0x100002f00", "--stop-address=0x100003600", core])
-                    xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("showStartPageWidgets", "show login dialog", "Studio Launch Intent is", "Authenticated : YES", "openPlaceWithFilename")):
