@@ -444,11 +444,12 @@ def disasm_crash(app: Path, out: Path):
                 for needle in (
                     b"Authenticated : ",
                     b"LoginPageOpenTime",
-                    b"handleNoLocal",
-                    b"showLoginPageWidgets",
+                    b"Is Studio Configured User Id Present",
+                    b"login (automatic)",
+                    b"CookieKeyValueStorage",
+                    b"RobloxStudioAuth/userid",
                     b"enterUserScope",
                     b"openPlaceWithFilename",
-                    b"EditFile",
                 ):
                     pos = s_off
                     while True:
@@ -531,11 +532,12 @@ def disasm_crash(app: Path, out: Path):
                                     pending.pop(w & 0x1f, None)
                             xref_lines.append(l + note)
 
-                    for pc, label in hits[:20]:
-                        disasm_range(f"xref 0x{pc:x} -> {label}", max(t_va, pc - 0x120), min(t_va + t_sz, pc + 0x120))
+                    # Dump targeted disassembly & callers first so nothing is truncated in simtest.md
+                    disasm_range("handleNoLocalCredentials branch target", 0x10298e800, 0x10298ea00)
+                    disasm_range("login_page_gate region", 0x1029aaea0, 0x1029ab040)
                     seen_fns = set()
                     for pc, label in hits:
-                        if any(k in label for k in ("Authenticated : ", "LoginPageOpenTime", "handleNoLocal", "showLoginPageWidgets", "enterUserScope", "openPlaceWithFilename")):
+                        if any(k in label for k in ("Authenticated : ", "Is Studio Configured", "login (automatic)", "RobloxStudioAuth/userid", "enterUserScope", "openPlaceWithFilename")):
                             f_idx = (pc - t_va) // 4
                             while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
                                 f_idx -= 1
@@ -553,11 +555,13 @@ def disasm_crash(app: Path, out: Path):
                                     if (t_va + i * 4) + (imm26 << 2) == fn_va:
                                         callers.append(t_va + i * 4)
                             xref_lines.append(f"caller_count={len(callers)}")
-                            for cpc in callers[:8]:
+                            for cpc in callers[:5]:
                                 xref_lines.append(f"--- caller 0x{cpc:x} -> {label}")
                                 r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                        f"--start-address=0x{cpc - 0x80:x}", f"--stop-address=0x{cpc + 0x40:x}", core])
+                                        f"--start-address=0x{cpc - 0x60:x}", f"--stop-address=0x{cpc + 0x40:x}", core])
                                 xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                    for pc, label in hits[:16]:
+                        disasm_range(f"xref 0x{pc:x} -> {label}", max(t_va, pc - 0x80), min(t_va + t_sz, pc + 0x80))
                 (out / "xrefs.txt").write_text("\n".join(xref_lines) + "\n")
         except Exception as e:
             lines.append(f"xref error: {e}")
