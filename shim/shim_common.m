@@ -1120,3 +1120,38 @@ static void display_link_image_added(const struct mach_header *mh, intptr_t slid
 __attribute__((constructor)) static void rbxport_hook_display_link(void) {
     _dyld_register_func_for_add_image(display_link_image_added);
 }
+
+// ---- Seed synthetic RobloxStudioAuth cookies in NSHTTPCookieStorage ----
+static IMP g_orig_cookies_for_url;
+static NSArray<NSHTTPCookie *> *shim_cookies_for_url(id self, SEL _cmd, NSURL *url) {
+    NSArray<NSHTTPCookie *> *orig = ((NSArray<NSHTTPCookie *> *(*)(id, SEL, NSURL *))g_orig_cookies_for_url)(self, _cmd, url);
+    NSString *abs = url.absoluteString ?: @"";
+    if ([abs containsString:@"RobloxStudioAuth"] && orig.count == 0) {
+        NSString *key = url.lastPathComponent ?: @"";
+        NSString *val = nil;
+        if ([key isEqualToString:@"userid"]) val = @"12345678";
+        else if ([key isEqualToString:@".ROBLOSECURITY"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
+        else if ([key isEqualToString:@"oauth2RefreshToken"]) val = @"dummy_refresh_token";
+        else if ([key isEqualToString:@"accessToken"]) val = @"dummy_access_token";
+        else if ([key isEqualToString:@"Cookies"]) val = @"[{\"name\":\".ROBLOSECURITY\",\"value\":\"dummy\",\"domain\":\".roblox.com\",\"path\":\"/\"}]";
+        if (val) {
+            NSHTTPCookie *c = [NSHTTPCookie cookieWithProperties:@{
+                NSHTTPCookieDomain: @".roblox.com",
+                NSHTTPCookiePath: url.path ?: @"/",
+                NSHTTPCookieName: key,
+                NSHTTPCookieValue: val,
+                NSHTTPCookieSecure: @"TRUE",
+            }];
+            if (c) {
+                shim_log("seed cookie for %s (%zu bytes)", abs.UTF8String, (size_t)val.length);
+                return @[c];
+            }
+        }
+    }
+    return orig;
+}
+__attribute__((constructor)) static void rbxport_hook_cookies(void) {
+    Class cls = [NSHTTPCookieStorage class];
+    Method m = class_getInstanceMethod(cls, @selector(cookiesForURL:));
+    if (m) g_orig_cookies_for_url = method_setImplementation(m, (IMP)shim_cookies_for_url);
+}

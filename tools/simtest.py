@@ -535,6 +535,8 @@ def disasm_crash(app: Path, out: Path):
                     # Dump targeted disassembly & callers first so nothing is truncated in simtest.md
                     disasm_range("handleNoLocalCredentials branch target", 0x10298e800, 0x10298ea00)
                     disasm_range("login_page_gate region", 0x1029aaea0, 0x1029ab040)
+                    disasm_range("login (automatic)", 0x10296f4d4, 0x10296f780)
+                    disasm_range("Is Studio Configured User Id Present", 0x1072a0ee0, 0x1072a1000)
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("Authenticated : ", "Is Studio Configured", "login (automatic)", "RobloxStudioAuth/userid", "enterUserScope", "openPlaceWithFilename")):
