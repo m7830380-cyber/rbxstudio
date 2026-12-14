@@ -267,8 +267,10 @@ def main():
             clean = [l for l in raw.splitlines() if not any(s in l for s in skip)]
             flow_re = re.compile(r"Login|PageWidgets|KeyValueStorage|PlaceSession|StudioMain|EditFile|DataModel|StartPage|Cookie|UserId|Auth|Account|OpenPlace", re.I)
             flow = [l for l in raw.splitlines() if flow_re.search(l) and "Redundant Flag ID:" not in l]
+            plog = (out / "port.log").read_text(errors="replace") if (out / "port.log").exists() else ""
+            shim_auth = [l for l in plog.splitlines() if "cookie" in l.lower() or "auth" in l.lower()]
             (out / "roblox_clean.log").write_text(
-                "=== FLOW ===\n" + "\n".join(flow[:200]) + "\n=== CLEAN ===\n" + "\n".join(clean[:300]) + "\n"
+                "=== SHIM AUTH ===\n" + "\n".join(shim_auth[:50]) + "\n=== FLOW ===\n" + "\n".join(flow[:200]) + "\n=== CLEAN ===\n" + "\n".join(clean[:300]) + "\n"
             )
     except Exception as e:
         (out / "roblox_clean.log").write_text(f"roblox_clean error: {e!r}\n")
@@ -537,6 +539,8 @@ def disasm_crash(app: Path, out: Path):
                     disasm_range("login_page_gate region", 0x1029aaea0, 0x1029ab040)
                     disasm_range("login (automatic)", 0x10296f4d4, 0x10296f780)
                     disasm_range("Is Studio Configured User Id Present", 0x1072a0ee0, 0x1072a1000)
+                    disasm_range("CookieKeyValueStorage::read", 0x107296200, 0x107296700)
+                    disasm_range("Authenticated YES caller", 0x1021e3750, 0x1021e3950)
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("Authenticated : ", "Is Studio Configured", "login (automatic)", "RobloxStudioAuth/userid", "enterUserScope", "openPlaceWithFilename")):

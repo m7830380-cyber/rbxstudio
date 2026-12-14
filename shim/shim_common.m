@@ -1123,35 +1123,54 @@ __attribute__((constructor)) static void rbxport_hook_display_link(void) {
 
 // ---- Seed synthetic RobloxStudioAuth cookies in NSHTTPCookieStorage ----
 static IMP g_orig_cookies_for_url;
+static IMP g_orig_cookies;
+static NSHTTPCookie *make_auth_cookie(NSString *key, NSString *val) {
+    return [NSHTTPCookie cookieWithProperties:@{
+        NSHTTPCookieOriginURL: [NSURL URLWithString:[@"https://www.roblox.com/RobloxStudioAuth/" stringByAppendingString:key]],
+        NSHTTPCookieDomain: @"www.roblox.com",
+        NSHTTPCookiePath: [@"/RobloxStudioAuth/" stringByAppendingString:key],
+        NSHTTPCookieName: key,
+        NSHTTPCookieValue: val,
+        NSHTTPCookieSecure: @"TRUE",
+    }];
+}
+static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
+    NSString *val = nil;
+    if ([key isEqualToString:@"userid"]) val = @"12345678";
+    else if ([key isEqualToString:@".ROBLOSECURITY"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
+    else if ([key isEqualToString:@"oauth2RefreshToken"]) val = @"dummy_refresh_token";
+    else if ([key isEqualToString:@"accessToken"]) val = @"dummy_access_token";
+    else if ([key isEqualToString:@"Cookies"]) val = @"[{\"name\":\".ROBLOSECURITY\",\"value\":\"dummy\",\"domain\":\".roblox.com\",\"path\":\"/\"}]";
+    if (!val) return nil;
+    NSHTTPCookie *c = make_auth_cookie(key, val);
+    return c ? @[c] : nil;
+}
 static NSArray<NSHTTPCookie *> *shim_cookies_for_url(id self, SEL _cmd, NSURL *url) {
     NSArray<NSHTTPCookie *> *orig = ((NSArray<NSHTTPCookie *> *(*)(id, SEL, NSURL *))g_orig_cookies_for_url)(self, _cmd, url);
     NSString *abs = url.absoluteString ?: @"";
-    if ([abs containsString:@"RobloxStudioAuth"] && orig.count == 0) {
-        NSString *key = url.lastPathComponent ?: @"";
-        NSString *val = nil;
-        if ([key isEqualToString:@"userid"]) val = @"12345678";
-        else if ([key isEqualToString:@".ROBLOSECURITY"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
-        else if ([key isEqualToString:@"oauth2RefreshToken"]) val = @"dummy_refresh_token";
-        else if ([key isEqualToString:@"accessToken"]) val = @"dummy_access_token";
-        else if ([key isEqualToString:@"Cookies"]) val = @"[{\"name\":\".ROBLOSECURITY\",\"value\":\"dummy\",\"domain\":\".roblox.com\",\"path\":\"/\"}]";
-        if (val) {
-            NSHTTPCookie *c = [NSHTTPCookie cookieWithProperties:@{
-                NSHTTPCookieDomain: @".roblox.com",
-                NSHTTPCookiePath: url.path ?: @"/",
-                NSHTTPCookieName: key,
-                NSHTTPCookieValue: val,
-                NSHTTPCookieSecure: @"TRUE",
-            }];
-            if (c) {
-                shim_log("seed cookie for %s (%zu bytes)", abs.UTF8String, (size_t)val.length);
-                return @[c];
-            }
+    if ([abs containsString:@"RobloxStudioAuth"]) {
+        shim_log("cookiesForURL: %s -> orig=%lu", abs.UTF8String, (unsigned long)orig.count);
+        if (orig.count == 0) {
+            NSArray<NSHTTPCookie *> *synth = auth_cookies_dict(url.lastPathComponent ?: @"");
+            if (synth) return synth;
         }
     }
     return orig;
 }
+static NSArray<NSHTTPCookie *> *shim_cookies(id self, SEL _cmd) {
+    NSArray<NSHTTPCookie *> *orig = ((NSArray<NSHTTPCookie *> *(*)(id, SEL))g_orig_cookies)(self, _cmd);
+    SHIM_ONCE("NSHTTPCookieStorage -cookies called (count=%lu)", (unsigned long)orig.count);
+    return orig;
+}
 __attribute__((constructor)) static void rbxport_hook_cookies(void) {
+    NSHTTPCookieStorage *st = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+    for (NSString *k in @[@"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies"]) {
+        for (NSHTTPCookie *c in auth_cookies_dict(k)) [st setCookie:c];
+    }
+    shim_log("seeded %lu cookies in sharedHTTPCookieStorage", (unsigned long)st.cookies.count);
     Class cls = [NSHTTPCookieStorage class];
     Method m = class_getInstanceMethod(cls, @selector(cookiesForURL:));
     if (m) g_orig_cookies_for_url = method_setImplementation(m, (IMP)shim_cookies_for_url);
+    Method m2 = class_getInstanceMethod(cls, @selector(cookies));
+    if (m2) g_orig_cookies = method_setImplementation(m2, (IMP)shim_cookies);
 }
