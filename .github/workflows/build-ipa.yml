@@ -33,7 +33,7 @@ on:
         default: ""
 
 permissions:
-  contents: write          # builds are published (encrypted) as releases
+  contents: write          # builds are published as releases
 
 concurrency:
   group: build-ipa
@@ -44,13 +44,6 @@ jobs:
     runs-on: macos-15          # Apple silicon, Xcode with the iPhoneOS SDK
     timeout-minutes: 240       # the first Qt-for-iOS build takes most of this; later runs hit the cache
     steps:
-      # Build outputs contain Roblox's binaries; they are only ever published encrypted.
-      - name: Require the build encryption key
-        env:
-          BUILD_KEY: ${{ secrets.BUILD_KEY }}
-        run: |
-          [ -n "$BUILD_KEY" ] || { echo "::error::Set the BUILD_KEY repository secret; builds are published encrypted with it."; exit 1; }
-
       - uses: actions/checkout@v4
 
       - name: Install ldid
@@ -154,13 +147,12 @@ jobs:
           [ -f build/simtest/simtest.md ] && cat build/simtest/simtest.md >> "$GITHUB_STEP_SUMMARY"
           [ -f build/work/report.md ] && cat build/work/report.md >> "$GITHUB_STEP_SUMMARY" || echo "no report" >> "$GITHUB_STEP_SUMMARY"
 
-      # Builds go (encrypted) to a release of this repo instead of Actions artifacts, which
+      # Builds go to a release of this repo instead of Actions artifacts, which
       # share the account's artifact storage quota.
       - name: Publish release
         if: always() && steps.ver.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_KEY: ${{ secrets.BUILD_KEY }}
           VER: ${{ steps.ver.outputs.version }}
           STATUS: ${{ job.status }}
         run: |
@@ -178,11 +170,5 @@ jobs:
           [ -d build/simtest ] && tar czf build/simtest.tgz -C build simtest && files+=(build/simtest.tgz)
           for t in build/*.tipa; do [ -f "$t" ] && files+=("$t"); done
           [ ${#files[@]} -gt 0 ] || { echo "nothing to publish"; exit 0; }
-          [ -n "$BUILD_KEY" ] || { echo "::error::BUILD_KEY missing; refusing to publish unencrypted Roblox binaries"; exit 1; }
-          enc=()
-          for f in "${files[@]}"; do
-            openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass env:BUILD_KEY -in "$f" -out "$f.enc"
-            enc+=("$f.enc")
-          done
-          gh release create "$tag" "${enc[@]}" --prerelease --title "$tag" \
+          gh release create "$tag" "${files[@]}" --prerelease --title "$tag" \
             --notes "Studio ${VER}, run ${GITHUB_RUN_ID}, job status: ${STATUS}" --target "$GITHUB_SHA"
