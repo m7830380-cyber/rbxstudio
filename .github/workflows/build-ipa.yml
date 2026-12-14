@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-14          # Apple silicon, Xcode with the iPhoneOS SDK
+    runs-on: macos-15          # Apple silicon, Xcode with the iPhoneOS SDK
     timeout-minutes: 240       # the first Qt-for-iOS build takes most of this; later runs hit the cache
     steps:
       # Build outputs contain Roblox's binaries; they are only ever published encrypted.
