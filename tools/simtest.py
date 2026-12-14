@@ -442,13 +442,13 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"LaunchIntent",
-                    b".rbxlx",
-                    b".rbxl",
-                    b"-task",
-                    b"openPlace",
-                    b"CookieKeyValueStorage",
-                    b"RobloxStudioAuth",
+                    b"Authenticated : ",
+                    b"LoginPageOpenTime",
+                    b"handleNoLocal",
+                    b"showLoginPageWidgets",
+                    b"enterUserScope",
+                    b"openPlaceWithFilename",
+                    b"EditFile",
                 ):
                     pos = s_off
                     while True:
@@ -531,20 +531,11 @@ def disasm_crash(app: Path, out: Path):
                                     pending.pop(w & 0x1f, None)
                             xref_lines.append(l + note)
 
-                    disasm_range("main argv parse", 0x100002e50, 0x100003700)
-                    disasm_range("show login dialog", 0x10299a600, 0x10299a900)
-                    disasm_range("Authenticated : YES (1)", 0x1029aaef0, 0x1029ab100)
-                    disasm_range("Authenticated : YES (2)", 0x1021e3700, 0x1021e3900)
-                    disasm_range("Studio Launch Intent", 0x1072a1180, 0x1072a1300)
-                    disasm_range("showStartPageWidgets", 0x101cf2880, 0x101cf2a80)
-                    for pc, label in hits[:15]:
-                        xref_lines.append(f"--- xref 0x{pc:x} -> {label}")
-                        r = sh(["xcrun", "llvm-objdump", "-d", "--no-show-raw-insn",
-                                f"--start-address=0x{pc - 0x40:x}", f"--stop-address=0x{pc + 0x40:x}", core])
-                        xref_lines += [l for l in r.stdout.splitlines() if re.match(r"\s*[0-9a-f]+:", l)]
+                    for pc, label in hits[:20]:
+                        disasm_range(f"xref 0x{pc:x} -> {label}", max(t_va, pc - 0x120), min(t_va + t_sz, pc + 0x120))
                     seen_fns = set()
                     for pc, label in hits:
-                        if any(k in label for k in ("showStartPageWidgets", "show login dialog", "Studio Launch Intent is", "Authenticated : YES", "openPlaceWithFilename")):
+                        if any(k in label for k in ("Authenticated : ", "LoginPageOpenTime", "handleNoLocal", "showLoginPageWidgets", "enterUserScope", "openPlaceWithFilename")):
                             f_idx = (pc - t_va) // 4
                             while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
                                 f_idx -= 1
