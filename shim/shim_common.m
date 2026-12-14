@@ -1159,7 +1159,8 @@ static NSArray<NSHTTPCookie *> *shim_cookies_for_url(id self, SEL _cmd, NSURL *u
 }
 static NSArray<NSHTTPCookie *> *shim_cookies(id self, SEL _cmd) {
     NSArray<NSHTTPCookie *> *orig = ((NSArray<NSHTTPCookie *> *(*)(id, SEL))g_orig_cookies)(self, _cmd);
-    SHIM_ONCE("NSHTTPCookieStorage -cookies called (count=%lu)", (unsigned long)orig.count);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shim_log("NSHTTPCookieStorage -cookies called (count=%lu)", (unsigned long)orig.count); });
     return orig;
 }
 __attribute__((constructor)) static void rbxport_hook_cookies(void) {
