@@ -517,11 +517,11 @@ def disasm_crash(app: Path, out: Path):
                                         imm12 <<= 12
                                     if rn in pending:
                                         tgt = pending[rn] + imm12
-                                        if cs_va <= tgt < cs_va + cs_sz:
-                                            off = cs_off + (tgt - cs_va)
-                                            end = raw.find(b"\x00", off, off + 120)
+                                        if s_va <= tgt < s_va + s_sz:
+                                            off = s_off + (tgt - s_va)
+                                            end = data.find(b"\x00", off, off + 120)
                                             if end != -1:
-                                                s = raw[off:end].decode("utf-8", "replace")
+                                                s = data[off:end].decode("utf-8", "replace")
                                                 note = f"  ; {s!r}"
                                         pending[rd] = tgt
                                 else:
