@@ -439,9 +439,14 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"the *.rbxl or *.rbxlx place file",
-                    b"localPlaceFileName",
-                    b"PlaceOpener::openPlaceWithFilename",
+                    b"show login dialog",
+                    b"Studio Launch Intent is ",
+                    b"Authenticated : ",
+                    b"localPlaceFile",
+                    b"Is Studio Configured User Id Present",
+                    b"Command line:",
+                    b"showStartPageWidgets",
+                    b"openPlaceWithFilename",
                 ):
                     pos = s_off
                     while True:
@@ -455,18 +460,6 @@ def disasm_crash(app: Path, out: Path):
                         targets[va] = data[cstart:cend].decode(errors="replace")[:100]
                         pos = (cend + 1) if cend != -1 else (idx + len(needle))
                 xref_lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
-                for label, va0, va1 in [
-                    ("cli_names_bc93", 0x10bc93e00, 0x10bc94100),
-                    ("cli_names_bc7d", 0x10bc7d800, 0x10bc7db00),
-                    ("cli_desc_be3c", 0x10be3cd00, 0x10be3d100),
-                ]:
-                    o0 = s_off + (va0 - s_va)
-                    o1 = s_off + (va1 - s_va)
-                    if s_off <= o0 < o1 <= s_off + s_sz:
-                        xref_lines.append(f"--- {label} 0x{va0:x}..0x{va1:x}")
-                        for chunk in data[o0:o1].split(b"\x00"):
-                            if chunk:
-                                xref_lines.append("  " + chunk.decode(errors="replace")[:100])
                 for va, s in sorted(targets.items())[:80]:
                     xref_lines.append(f"  str 0x{va:x}: {s}")
                 if targets:
@@ -502,7 +495,7 @@ def disasm_crash(app: Path, out: Path):
                     # Find function start for key functions and scan BL callers
                     seen_fns = set()
                     for pc, label in hits:
-                        if any(k in label for k in ("showStartPageWidgets", "showLoginPageWidgets", "Studio Launch Intent is", "Authenticated : YES")):
+                        if any(k in label for k in ("showStartPageWidgets", "show login dialog", "Studio Launch Intent is", "Authenticated : YES", "openPlaceWithFilename")):
                             f_idx = (pc - t_va) // 4
                             while f_idx > 0 and insns[f_idx - 1] != 0xd65f03c0:
                                 f_idx -= 1
