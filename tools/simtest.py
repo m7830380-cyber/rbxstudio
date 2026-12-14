@@ -219,11 +219,14 @@ def main():
         "FLogPageWidgetsManager": "7",
         "FLogPlaceSessionConfiguration": "7",
         "FLogPlaceSessionTaskRegister": "7",
+        "FLogPlaceOpener": "7",
+        "FLogPlaceManager": "7",
         "FLogStudioMain": "7",
         "FLogClientSettings": "7",
         "FIntStudioLoginPageRolloutPercent": "0",
+        "FFlagLoginDialogExecDisallowed": "True",
     }, indent=2))
-    launch_args = [f"{installed_app}/test_scene.rbxlx"]
+    launch_args = ["-localPlaceFile", f"{installed_app}/test_scene.rbxlx"]
     start = time.time()
     r = sh(["xcrun", "simctl", "launch", "--terminate-running-process", f"--stdout={out / 'stdout.txt'}",
             f"--stderr={out / 'stderr.txt'}", udid, BUNDLE_ID, *launch_args], env=env)
