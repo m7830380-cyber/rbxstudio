@@ -600,6 +600,17 @@ def disasm_crash(app: Path, out: Path):
                             xref_lines.append(l + note)
 
                     # Dump targeted disassembly for graphics requirement checks
+                    try:
+                        str_va = 0x10ba1a28e
+                        if s_va <= str_va < s_va + s_sz:
+                            off = s_off + (str_va - s_va)
+                            end = data.find(b"\x00", off, off + 200)
+                            xref_lines.append(f"### err_str 0x{str_va:x}: {data[off:end].decode('utf-8', 'replace')!r}")
+                    except Exception as e:
+                        xref_lines.append(f"### err_str error: {e}")
+                    disasm_range("isMetalSupported 0x103af1b04", 0x103af1b04, 0x103af1e00)
+                    disasm_range("createDeviceMetal 0x10434f824", 0x10434f824, 0x10434fb00)
+                    disasm_range("DeviceMetal_pre 0x103af2200", 0x103af2200, 0x103af28b0)
                     seen_gfx = set()
                     for pc, label in hits:
                         if pc in seen_gfx:
