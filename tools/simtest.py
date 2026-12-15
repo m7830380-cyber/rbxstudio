@@ -445,20 +445,13 @@ def disasm_crash(app: Path, out: Path):
                 xref_lines = []
                 # Search all Mach-O files in app for graphics/requirements strings (case-insensitive & UTF-16LE)
                 gfx_pats = [
-                    b"graphics card",
-                    b"minimum requirements",
-                    b"does not meet",
-                    b"failed to initialize graphics",
-                    b"failed to create graphics",
-                    b"trying graphics mode",
-                    b"metal renderer:",
-                    b"isapplegpu",
-                    b"video memory size",
-                    b"devicedenied",
-                    b"graphicscard",
+                    b"norenderbackend",
+                    b"failed to init graphics mode",
+                    b"renderbackend",
                     b"supportsfamily",
                     b"supportsfeatureset",
                 ]
+                targets[0x10ba1a28e] = "Studio.App.RenderScheduler.NoRenderBackend"
                 bundle_hits = []
                 for fpath in sorted(app.rglob("*")):
                     if not fpath.is_file():
@@ -600,26 +593,15 @@ def disasm_crash(app: Path, out: Path):
                             xref_lines.append(l + note)
 
                     # Dump targeted disassembly for graphics requirement checks
-                    try:
-                        # Map VA in __TEXT directly (fileoff == va - 0x100000000)
-                        str_off = 0x10ba1a28e - 0x100000000
-                        if 0 <= str_off < len(data):
-                            end = data.find(b"\x00", str_off, str_off + 200)
-                            xref_lines.append(f"### err_str 0x10ba1a28e: {data[str_off:end].decode('utf-8', 'replace')!r}")
-                    except Exception as e:
-                        xref_lines.append(f"### err_str error: {e}")
-                    for qm in sorted(app.rglob("*.qm")):
-                        qb = qm.read_bytes()
-                        for pat in (b"graphics card", b"minimum requirements"):
-                            p16 = pat.decode().encode("utf-16-be")
-                            qi = qb.find(p16)
-                            if qi != -1:
-                                snip = qb[max(0, qi - 64):min(len(qb), qi + 160)].decode("utf-16-be", "replace")
-                                xref_lines.append(f"### qm hit {qm.name}: {snip!r}")
-                    disasm_range("DeviceMetal_head 0x103af1e00", 0x103af1e00, 0x103af2200)
-                    disasm_range("DeviceMetal_post 0x103af2dac", 0x103af2dac, 0x103af3300)
-                    disasm_range("CreateGraphicsEngine_head 0x108305a00", 0x108305a00, 0x108305bd4)
-                    disasm_range("CreateGraphicsEngine_tail 0x1083060d4", 0x1083060d4, 0x108306320)
+                    disasm_range("DeviceMetal_end 0x103af3300", 0x103af3300, 0x103af38c4)
+                    for i, w in enumerate(insns):
+                        if (w & 0xfc000000) == 0x94000000:
+                            imm26 = w & 0x03ffffff
+                            if imm26 & 0x02000000:
+                                imm26 -= 0x04000000
+                            if (t_va + i * 4) + (imm26 << 2) == 0x108305ad8:
+                                cpc = t_va + i * 4
+                                disasm_range(f"CreateGraphicsEngine_caller 0x{cpc:x}", max(t_va, cpc - 0x120), min(t_va + t_sz, cpc + 0x120))
                     seen_gfx = set()
                     for pc, label in hits:
                         if pc in seen_gfx:
