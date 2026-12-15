@@ -443,31 +443,85 @@ def disasm_crash(app: Path, out: Path):
                 s_va, s_sz, s_off = int(m_str.group(1), 16), int(m_str.group(2), 16), int(m_str.group(3))
                 targets = {}
                 xref_lines = []
-                for needle in (
+                # Search all Mach-O files in app for graphics/requirements strings (case-insensitive & UTF-16LE)
+                gfx_pats = [
                     b"graphics card",
                     b"minimum requirements",
-                    b"Your graphics",
-                    b"Failed to initialize graphics",
-                    b"supportsFamily",
-                    b"supportsFeatureSet",
-                    b"GraphicsCard",
-                ):
-                    pos = s_off
-                    while True:
-                        idx = data.find(needle, pos, s_off + s_sz)
-                        if idx == -1:
-                            break
-                        cstart = data.rfind(b"\x00", s_off, idx)
-                        cstart = (cstart + 1) if cstart != -1 else s_off
-                        cend = data.find(b"\x00", idx, s_off + s_sz)
-                        va = s_va + (cstart - s_off)
-                        targets[va] = data[cstart:cend].decode(errors="replace")[:100]
-                        pos = (cend + 1) if cend != -1 else (idx + len(needle))
-                xref_lines.append(f"### Login/StartPage xrefs (targets={len(targets)})")
+                    b"does not meet",
+                    b"failed to initialize graphics",
+                    b"failed to create graphics",
+                    b"supportsfamily",
+                    b"supportsfeatureset",
+                ]
+                bundle_hits = []
+                for fpath in sorted(app.rglob("*")):
+                    if not fpath.is_file():
+                        continue
+                    try:
+                        b = fpath.read_bytes()
+                    except Exception:
+                        continue
+                    low = b.lower()
+                    for pat in gfx_pats:
+                        idx = low.find(pat)
+                        if idx != -1:
+                            cs = max(0, b.rfind(b"\x00", max(0, idx - 200), idx) + 1)
+                            ce = b.find(b"\x00", idx, min(len(b), idx + 200))
+                            if ce == -1:
+                                ce = min(len(b), idx + 120)
+                            snip = b[cs:ce].decode("utf-8", "replace").replace("\n", "\\n")
+                            bundle_hits.append(f"  {fpath.relative_to(app)} @0x{idx:x}: {snip[:140]}")
+                        pat16 = pat.decode().encode("utf-16-le")
+                        idx16 = b.lower().find(pat16) if False else b.find(pat16)
+                        if idx16 != -1:
+                            bundle_hits.append(f"  {fpath.relative_to(app)} (utf16) @0x{idx16:x}: {pat.decode()}")
+                xref_lines.append(f"### Bundle graphics/requirements hits ({len(bundle_hits)})")
+                xref_lines.extend(bundle_hits[:80])
+
+                # Also search RobloxStudioCore across __cstring, __const, __objc_methname
+                all_sects = []
+                for sm in re.finditer(r"sectname (__cstring|__const|__objc_methname|__ustring)\s+segname __TEXT\s+addr 0x([0-9a-f]+)\s+size 0x([0-9a-f]+)\s+offset (\d+)", lc):
+                    all_sects.append((sm.group(1), int(sm.group(2), 16), int(sm.group(3), 16), int(sm.group(4))))
+                core_low = data.lower()
+                for sname, sva, ssz, soff in all_sects:
+                    for pat in gfx_pats:
+                        pos = soff
+                        while True:
+                            idx = core_low.find(pat, pos, soff + ssz)
+                            if idx == -1:
+                                break
+                            cstart = data.rfind(b"\x00", soff, idx)
+                            cstart = (cstart + 1) if cstart != -1 else soff
+                            cend = data.find(b"\x00", idx, soff + ssz)
+                            if cend == -1:
+                                cend = min(soff + ssz, idx + 120)
+                            va = sva + (cstart - soff)
+                            targets[va] = f"[{sname}] " + data[cstart:cend].decode("utf-8", "replace")[:100]
+                            pos = cend + 1
+                xref_lines.append(f"### Core graphics targets ({len(targets)})")
                 for va, s in sorted(targets.items())[:80]:
                     xref_lines.append(f"  str 0x{va:x}: {s}")
-                if targets:
-                    pages = {va & ~0xfff for va in targets}
+
+                # Also find __objc_selrefs / __objc_stubs pointing to supportsFamily: / supportsFeatureSet:
+                sel_vas = {va for va, s in targets.items() if "supportsFamily" in s or "supportsFeatureSet" in s}
+                selref_vas = {}
+                m_sr = re.search(r"sectname __objc_selrefs\s+segname __DATA_CONST\s+addr 0x([0-9a-f]+)\s+size 0x([0-9a-f]+)\s+offset (\d+)", lc)
+                if m_sr and sel_vas:
+                    sr_va, sr_sz, sr_off = int(m_sr.group(1), 16), int(m_sr.group(2), 16), int(m_sr.group(3))
+                    for off in range(0, sr_sz, 8):
+                        ptr = struct.unpack_from("<Q", data, sr_off + off)[0] & 0xffffffffffff
+                        if ptr in sel_vas:
+                            selref_vas[sr_va + off] = targets[ptr]
+                            xref_lines.append(f"  selref 0x{sr_va + off:x} -> {targets[ptr]}")
+                # Find objc_msgSend stubs in __objc_stubs or __stubs via nm/otool
+                nm_out = sh(["nm", "-m", core]).stdout
+                stub_targets = {}
+                for line in nm_out.splitlines():
+                    if "supportsFamily" in line or "supportsFeatureSet" in line:
+                        xref_lines.append(f"  nm: {line.strip()}")
+                if targets or selref_vas:
+                    all_target_vas = {**targets, **selref_vas}
+                    pages = {va & ~0xfff for va in all_target_vas}
                     text_bytes = data[t_off:t_off + t_sz]
                     insns = struct.unpack(f"<{len(text_bytes)//4}I", text_bytes)
                     hits = []
@@ -487,8 +541,14 @@ def disasm_crash(app: Path, out: Path):
                                     if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
                                         off12 = (w2 >> 10) & 0xfff
                                         target_va = page + off12
-                                        if target_va in targets:
-                                            hits.append((pc, targets[target_va]))
+                                        if target_va in all_target_vas:
+                                            hits.append((pc, all_target_vas[target_va]))
+                                            break
+                                    elif (w2 & 0xffc00000) == 0xf9400000 and ((w2 >> 5) & 0x1f) == rd:
+                                        off12 = ((w2 >> 10) & 0xfff) * 8
+                                        target_va = page + off12
+                                        if target_va in all_target_vas:
+                                            hits.append((pc, all_target_vas[target_va]))
                                             break
                     xref_lines.append(f"hits={len(hits)}")
                     # Dump targeted disassembly first so it is never truncated in simtest.md
