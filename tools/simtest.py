@@ -444,14 +444,13 @@ def disasm_crash(app: Path, out: Path):
                 targets = {}
                 xref_lines = []
                 for needle in (
-                    b"Authenticated : ",
-                    b"LoginPageOpenTime",
-                    b"Is Studio Configured User Id Present",
-                    b"login (automatic)",
-                    b"CookieKeyValueStorage",
-                    b"RobloxStudioAuth/userid",
-                    b"enterUserScope",
-                    b"openPlaceWithFilename",
+                    b"graphics card",
+                    b"minimum requirements",
+                    b"Your graphics",
+                    b"Failed to initialize graphics",
+                    b"supportsFamily",
+                    b"supportsFeatureSet",
+                    b"GraphicsCard",
                 ):
                     pos = s_off
                     while True:
@@ -534,13 +533,13 @@ def disasm_crash(app: Path, out: Path):
                                     pending.pop(w & 0x1f, None)
                             xref_lines.append(l + note)
 
-                    # Dump targeted disassembly & callers first so nothing is truncated in simtest.md
-                    disasm_range("handleNoLocalCredentials branch target", 0x10298e800, 0x10298ea00)
-                    disasm_range("login_page_gate region", 0x1029aaea0, 0x1029ab040)
-                    disasm_range("login (automatic)", 0x10296f4d4, 0x10296f780)
-                    disasm_range("Is Studio Configured User Id Present", 0x1072a0ee0, 0x1072a1000)
-                    disasm_range("CookieKeyValueStorage::read", 0x107296200, 0x107296700)
-                    disasm_range("Authenticated YES caller", 0x1021e3750, 0x1021e3950)
+                    # Dump targeted disassembly for graphics requirement checks
+                    seen_gfx = set()
+                    for pc, label in hits:
+                        if pc in seen_gfx:
+                            continue
+                        seen_gfx.add(pc)
+                        disasm_range(f"gfx xref: {label} @ 0x{pc:x}", max(t_va, pc - 0x200), min(t_va + t_sz, pc + 0x120))
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("Authenticated : ", "Is Studio Configured", "login (automatic)", "RobloxStudioAuth/userid", "enterUserScope", "openPlaceWithFilename")):
