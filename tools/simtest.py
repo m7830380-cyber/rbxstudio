@@ -593,7 +593,16 @@ def disasm_crash(app: Path, out: Path):
                             xref_lines.append(l + note)
 
                     # Dump targeted disassembly for graphics requirement checks
-                    disasm_range("DeviceMetal_end 0x103af3300", 0x103af3300, 0x103af38c4)
+                    disasm_range("CreateGraphicsEngine_modes 0x108305bd4", 0x108305bd4, 0x108305e50)
+                    disasm_range("createDeviceMetal_fn 0x103af1b90", 0x103af1b90, 0x103af1e00)
+                    # Inspect first metallib header in shader pack
+                    import glob as _glob
+                    for sp in sorted(_glob.glob(os.path.join(app_path, "**/*metal*"), recursive=True))[:10]:
+                        if os.path.isfile(sp):
+                            with open(sp, "rb") as _sf:
+                                _sd = _sf.read(65536)
+                            _idx = _sd.find(b"MTLB")
+                            xref_lines.append(f"shader_file: {os.path.relpath(sp, app_path)} size={os.path.getsize(sp)} MTLB@{_idx} hdr={_sd[_idx:_idx+16].hex() if _idx>=0 else 'none'}")
                     for i, w in enumerate(insns):
                         if (w & 0xfc000000) == 0x94000000:
                             imm26 = w & 0x03ffffff
