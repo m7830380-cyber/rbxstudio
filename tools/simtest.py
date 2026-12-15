@@ -450,6 +450,12 @@ def disasm_crash(app: Path, out: Path):
                     b"does not meet",
                     b"failed to initialize graphics",
                     b"failed to create graphics",
+                    b"trying graphics mode",
+                    b"metal renderer:",
+                    b"isapplegpu",
+                    b"video memory size",
+                    b"devicedenied",
+                    b"graphicscard",
                     b"supportsfamily",
                     b"supportsfeatureset",
                 ]
@@ -599,7 +605,7 @@ def disasm_crash(app: Path, out: Path):
                         if pc in seen_gfx:
                             continue
                         seen_gfx.add(pc)
-                        disasm_range(f"gfx xref: {label} @ 0x{pc:x}", max(t_va, pc - 0x200), min(t_va + t_sz, pc + 0x120))
+                        disasm_range(f"gfx xref: {label} @ 0x{pc:x}", max(t_va, pc - 0x280), min(t_va + t_sz, pc + 0x280))
                     seen_fns = set()
                     for pc, label in hits:
                         if any(k in label for k in ("Authenticated : ", "Is Studio Configured", "login (automatic)", "RobloxStudioAuth/userid", "enterUserScope", "openPlaceWithFilename")):
