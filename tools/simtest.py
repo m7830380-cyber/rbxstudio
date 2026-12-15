@@ -601,16 +601,25 @@ def disasm_crash(app: Path, out: Path):
 
                     # Dump targeted disassembly for graphics requirement checks
                     try:
-                        str_va = 0x10ba1a28e
-                        if s_va <= str_va < s_va + s_sz:
-                            off = s_off + (str_va - s_va)
-                            end = data.find(b"\x00", off, off + 200)
-                            xref_lines.append(f"### err_str 0x{str_va:x}: {data[off:end].decode('utf-8', 'replace')!r}")
+                        # Map VA in __TEXT directly (fileoff == va - 0x100000000)
+                        str_off = 0x10ba1a28e - 0x100000000
+                        if 0 <= str_off < len(data):
+                            end = data.find(b"\x00", str_off, str_off + 200)
+                            xref_lines.append(f"### err_str 0x10ba1a28e: {data[str_off:end].decode('utf-8', 'replace')!r}")
                     except Exception as e:
                         xref_lines.append(f"### err_str error: {e}")
-                    disasm_range("isMetalSupported 0x103af1b04", 0x103af1b04, 0x103af1e00)
-                    disasm_range("createDeviceMetal 0x10434f824", 0x10434f824, 0x10434fb00)
-                    disasm_range("DeviceMetal_pre 0x103af2200", 0x103af2200, 0x103af28b0)
+                    for qm in sorted(app.rglob("*.qm")):
+                        qb = qm.read_bytes()
+                        for pat in (b"graphics card", b"minimum requirements"):
+                            p16 = pat.decode().encode("utf-16-be")
+                            qi = qb.find(p16)
+                            if qi != -1:
+                                snip = qb[max(0, qi - 64):min(len(qb), qi + 160)].decode("utf-16-be", "replace")
+                                xref_lines.append(f"### qm hit {qm.name}: {snip!r}")
+                    disasm_range("DeviceMetal_head 0x103af1e00", 0x103af1e00, 0x103af2200)
+                    disasm_range("DeviceMetal_post 0x103af2dac", 0x103af2dac, 0x103af3300)
+                    disasm_range("CreateGraphicsEngine_head 0x108305a00", 0x108305a00, 0x108305bd4)
+                    disasm_range("CreateGraphicsEngine_tail 0x1083060d4", 0x1083060d4, 0x108306320)
                     seen_gfx = set()
                     for pc, label in hits:
                         if pc in seen_gfx:
