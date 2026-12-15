@@ -854,13 +854,14 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
         const uint8_t *h = p;
         if (nl++ < 8) shim_log("newLibraryWithData: non-macOS metallib (%zu bytes) hdr %02x%02x %02x%02x os %02x", n, h[4], h[5], h[6], h[7], h[11]);
     }
-    if (mtlb && ((((const uint8_t *)p)[5] & 0x80) || (g_metal_sim && ((const uint8_t *)p)[11] != 0x87))) {
+    uint8_t want_os = g_metal_sim ? 0x87 : 0x82;
+    if (mtlb && n > 16 && ((((const uint8_t *)p)[5] & 0x80) || ((const uint8_t *)p)[11] != want_os)) {
         void *copy = malloc(n);
         memcpy(copy, p, n);
         ((uint8_t *)copy)[5] &= 0x7f;
-        // Header byte 11 is the target OS (0 = unspecified in Studio's pack). The simulator's
-        // Metal refuses pipelines from libraries not marked as simulator (0x87) builds.
-        if (g_metal_sim && n > 16) ((uint8_t *)copy)[11] = 0x87;
+        // Header byte 11 is the target OS (0 = unspecified in Studio's pack). Simulator Metal
+        // requires 0x87 (iOS Simulator) and device Metal requires 0x82 (iOS).
+        ((uint8_t *)copy)[11] = want_os;
         uint8_t *orig = malloc(n);
         memcpy(orig, copy, n);
         int pre = rehash_functions(orig, n, NULL); // >0 here would mean we misread the format
