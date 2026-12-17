@@ -597,7 +597,9 @@ static double view_backing_scale(id self, SEL _cmd) {
 }
 // AppKit's -[NSView addSubview:positioned:relativeTo:] (NSWindowAbove=1, NSWindowBelow=-1).
 static void view_add_subview_positioned(id self, SEL _cmd, id view, long place, id other) {
-    if (!view) return;
+    Class uiview = objc_getClass("UIView");
+    if (!view || (uiview && ![view isKindOfClass:uiview])) return;
+    if (other && uiview && ![other isKindOfClass:uiview]) other = nil;
     if (other && place == 1) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(self, sel_registerName("insertSubview:aboveSubview:"), view, other);
     } else if (other && place == -1) {
