@@ -250,6 +250,7 @@ def start_synth_auth_server(app_dir: Path, out: Path):
                         "sub": "12345678", "name": "TestUser", "nickname": "TestUser",
                         "preferred_username": "TestUser", "created_at": 1600000000,
                         "profile": "https://www.roblox.com/users/12345678/profile",
+                        "picture": "https://tr.rbxcdn.com/03dc2a9abe7b1aacaaf93ea46d5c0646/150/150/AvatarHeadshot/Png",
                     }).encode()
                 elif sni == "users.roblox.com" and path.startswith("/v1/users/authenticated"):
                     mock_body = json.dumps({"id": 12345678, "name": "TestUser", "displayName": "TestUser"}).encode()
