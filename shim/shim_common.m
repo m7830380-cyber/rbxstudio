@@ -1357,3 +1357,66 @@ SHIM_INTERPOSE(shim_SecItemCopyMatching, SecItemCopyMatching)
 SHIM_INTERPOSE(shim_SecItemAdd, SecItemAdd)
 SHIM_INTERPOSE(shim_SecItemUpdate, SecItemUpdate)
 SHIM_INTERPOSE(shim_SecItemDelete, SecItemDelete)
+
+// ---- Test-only (RBXPORT_SYNTH_AUTH=1) TLS/HTTP redirect for libcurl auth endpoints ----
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+
+static int rbxport_synth_port(void) {
+    const char *synth = getenv("RBXPORT_SYNTH_AUTH");
+    if (!synth || *synth != '1') return 0;
+    const char *ps = getenv("RBXPORT_SYNTH_PORT");
+    int p = ps ? atoi(ps) : 0;
+    return (p > 0 && p < 65536) ? p : 0;
+}
+
+static int shim_getaddrinfo(const char *node, const char *service,
+                            const struct addrinfo *hints, struct addrinfo **res) {
+    if (rbxport_synth_port() > 0 && node &&
+        (!strcmp(node, "apis.roblox.com") || !strcmp(node, "users.roblox.com"))) {
+        struct addrinfo h;
+        if (hints) h = *hints; else memset(&h, 0, sizeof(h));
+        h.ai_family = AF_INET;
+        return getaddrinfo("127.0.0.1", service, &h, res);
+    }
+    return getaddrinfo(node, service, hints, res);
+}
+
+static int shim_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    int p = rbxport_synth_port();
+    if (p > 0 && addr) {
+        if (addr->sa_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+            if (ntohs(sin->sin_port) == 443) {
+                struct sockaddr_in local = *sin;
+                local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                local.sin_port = htons((uint16_t)p);
+                return connect(fd, (const struct sockaddr *)&local, sizeof(local));
+            }
+        } else if (addr->sa_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+            if (ntohs(sin6->sin6_port) == 443) {
+                struct sockaddr_in6 local6 = *sin6;
+                memset(&local6.sin6_addr, 0, sizeof(local6.sin6_addr));
+                local6.sin6_addr.s6_addr[15] = 1;
+                local6.sin6_port = htons((uint16_t)p);
+                return connect(fd, (const struct sockaddr *)&local6, sizeof(local6));
+            }
+        }
+    }
+    return connect(fd, addr, len);
+}
+
+static bool shim_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
+    if (rbxport_synth_port() > 0) {
+        if (error) *error = NULL;
+        return true;
+    }
+    return SecTrustEvaluateWithError(trust, error);
+}
+
+SHIM_INTERPOSE(shim_getaddrinfo, getaddrinfo)
+SHIM_INTERPOSE(shim_connect, connect)
+SHIM_INTERPOSE(shim_SecTrustEvaluateWithError, SecTrustEvaluateWithError)

@@ -22,9 +22,13 @@ import re
 import json
 import os
 import plistlib
+import select
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -113,6 +117,248 @@ def make_sim_app(src: Path, dst: Path) -> dict:
     return {"machos": len(machos), "problems": problems, "executable": pl["CFBundleExecutable"]}
 
 
+def _parse_tls_sni(data: bytes) -> str:
+    if len(data) < 5 or data[0] != 0x16:
+        return ""
+    rec_len = int.from_bytes(data[3:5], "big")
+    end = min(len(data), 5 + rec_len)
+    pos = 5
+    if pos + 4 > end or data[pos] != 0x01:
+        return ""
+    pos += 4 + 2 + 32  # handshake hdr + client_version + random
+    if pos >= end:
+        return ""
+    pos += 1 + data[pos]  # session_id
+    if pos + 2 > end:
+        return ""
+    cs_len = int.from_bytes(data[pos:pos + 2], "big")
+    pos += 2 + cs_len
+    if pos >= end:
+        return ""
+    pos += 1 + data[pos]  # compression_methods
+    if pos + 2 > end:
+        return ""
+    ext_len = int.from_bytes(data[pos:pos + 2], "big")
+    pos += 2
+    ext_end = min(end, pos + ext_len)
+    while pos + 4 <= ext_end:
+        etype = int.from_bytes(data[pos:pos + 2], "big")
+        elen = int.from_bytes(data[pos + 2:pos + 4], "big")
+        pos += 4
+        if etype == 0x0000 and pos + 5 <= ext_end:
+            nlen = int.from_bytes(data[pos + 3:pos + 5], "big")
+            if pos + 5 + nlen <= ext_end:
+                return data[pos + 5:pos + 5 + nlen].decode("ascii", "ignore")
+        pos += elen
+    return ""
+
+
+def start_synth_auth_server(app_dir: Path, out: Path):
+    tls_dir = out / "synth_tls"
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    ca_key, ca_crt = tls_dir / "ca.key", tls_dir / "ca.crt"
+    srv_key, srv_csr, srv_crt = tls_dir / "srv.key", tls_dir / "srv.csr", tls_dir / "srv.crt"
+    ext_cfg = tls_dir / "ext.cnf"
+    ext_cfg.write_text("subjectAltName=DNS:apis.roblox.com,DNS:users.roblox.com,DNS:auth.roblox.com\n")
+    sh(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key,
+        "-out", ca_crt, "-days", "2", "-subj", "/CN=RbxSimTestCA"], check=True)
+    sh(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", srv_key,
+        "-out", srv_csr, "-subj", "/CN=apis.roblox.com"], check=True)
+    sh(["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+        "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cfg], check=True)
+    ca_pem = ca_crt.read_text()
+    for pem in app_dir.rglob("cacert.pem"):
+        pem.write_text(pem.read_text(errors="replace") + "\n" + ca_pem)
+    sh(["codesign", "-f", "-s", "-", "--timestamp=none", app_dir])
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+    log_lock = threading.Lock()
+    log_path = out / "synth_http.log"
+
+    def log_http(msg: str):
+        with log_lock:
+            with log_path.open("a") as f:
+                f.write(msg + "\n")
+
+    srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    srv.bind(("::", 0))
+    srv.listen(64)
+    port = srv.getsockname()[1]
+    stop_ev = threading.Event()
+
+    def tunnel(a: socket.socket, b: socket.socket):
+        try:
+            while not stop_ev.is_set():
+                r, _, _ = select.select([a, b], [], [], 1.0)
+                if not r:
+                    continue
+                for s in r:
+                    d = s.recv(16384)
+                    if not d:
+                        return
+                    (b if s is a else a).sendall(d)
+        except Exception:
+            pass
+        finally:
+            for s in (a, b):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def handle_tls(conn: socket.socket, sni: str):
+        try:
+            ss = ctx.wrap_socket(conn, server_side=True)
+        except Exception as e:
+            log_http(f"TLS wrap failed for {sni}: {e!r}")
+            conn.close()
+            return
+        try:
+            buf = b""
+            while not stop_ev.is_set():
+                while b"\r\n\r\n" not in buf:
+                    chunk = ss.recv(8192)
+                    if not chunk:
+                        return
+                    buf += chunk
+                hdr_end = buf.index(b"\r\n\r\n") + 4
+                hdr_bytes = buf[:hdr_end]
+                rest = buf[hdr_end:]
+                lines = hdr_bytes.decode("latin1", "replace").split("\r\n")
+                parts = lines[0].split(" ")
+                method = parts[0] if parts else "GET"
+                path = parts[1] if len(parts) > 1 else "/"
+                clen = 0
+                for l in lines[1:]:
+                    if l.lower().startswith("content-length:"):
+                        clen = int(l.split(":", 1)[1].strip() or "0")
+                while len(rest) < clen:
+                    chunk = ss.recv(8192)
+                    if not chunk:
+                        break
+                    rest += chunk
+                body = rest[:clen]
+                buf = rest[clen:]
+
+                mock_body = None
+                if sni == "apis.roblox.com" and path.startswith("/oauth/v1/userinfo"):
+                    mock_body = json.dumps({
+                        "sub": "12345678", "name": "TestUser", "nickname": "TestUser",
+                        "preferred_username": "TestUser", "created_at": 1600000000,
+                        "profile": "https://www.roblox.com/users/12345678/profile",
+                    }).encode()
+                elif sni == "users.roblox.com" and path.startswith("/v1/users/authenticated"):
+                    mock_body = json.dumps({"id": 12345678, "name": "TestUser", "displayName": "TestUser"}).encode()
+                elif sni == "apis.roblox.com" and path.startswith("/oauth/v1/token"):
+                    mock_body = json.dumps({
+                        "access_token": "dummy_access_token", "refresh_token": "dummy_refresh_token",
+                        "token_type": "Bearer", "expires_in": 86400,
+                    }).encode()
+
+                if mock_body is not None:
+                    resp = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                            f"Content-Length: {len(mock_body)}\r\nConnection: keep-alive\r\n\r\n").encode() + mock_body
+                    ss.sendall(resp)
+                    log_http(f"MOCK 200 {method} https://{sni}{path}")
+                else:
+                    # Proxy non-auth paths on apis/users.roblox.com to real upstream, or fallback to 200 {}
+                    try:
+                        up_raw = socket.create_connection((sni, 443), timeout=10)
+                        up = ssl.create_default_context().wrap_socket(up_raw, server_hostname=sni)
+                        up.sendall(hdr_bytes + body)
+                        up_buf = b""
+                        up.settimeout(5.0)
+                        while True:
+                            try:
+                                c = up.recv(16384)
+                            except socket.timeout:
+                                break
+                            if not c:
+                                break
+                            up_buf += c
+                            if b"\r\n\r\n" in up_buf:
+                                h_end = up_buf.index(b"\r\n\r\n") + 4
+                                u_hdr = up_buf[:h_end].decode("latin1", "replace")
+                                u_cl = None
+                                for ul in u_hdr.split("\r\n"):
+                                    if ul.lower().startswith("content-length:"):
+                                        u_cl = int(ul.split(":", 1)[1].strip() or "0")
+                                if u_cl is not None and len(up_buf) >= h_end + u_cl:
+                                    break
+                        up.close()
+                        if up_buf:
+                            ss.sendall(up_buf)
+                            status_line = up_buf.split(b"\r\n", 1)[0].decode("latin1", "replace")
+                            log_http(f"PROXY {status_line} {method} https://{sni}{path}")
+                            if b"connection: close" in up_buf[:h_end].lower():
+                                return
+                            continue
+                    except Exception as e:
+                        log_http(f"PROXYERR {method} https://{sni}{path}: {e!r}")
+                    fb = b"{}"
+                    ss.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(fb)}\r\nConnection: keep-alive\r\n\r\n".encode() + fb)
+        except Exception as e:
+            log_http(f"HTTP err {sni}: {e!r}")
+        finally:
+            try:
+                ss.close()
+            except Exception:
+                pass
+
+    def handle_conn(conn: socket.socket):
+        sni = ""
+        try:
+            conn.settimeout(2.0)
+            for _ in range(25):
+                peek = conn.recv(4096, socket.MSG_PEEK)
+                if not peek:
+                    conn.close()
+                    return
+                sni = _parse_tls_sni(peek)
+                if sni or len(peek) >= 512:
+                    break
+                time.sleep(0.01)
+            conn.settimeout(None)
+        except Exception:
+            pass
+        if sni in ("apis.roblox.com", "users.roblox.com"):
+            handle_tls(conn, sni)
+        elif sni:
+            try:
+                up = socket.create_connection((sni, 443), timeout=10)
+                tunnel(conn, up)
+            except Exception:
+                conn.close()
+        else:
+            conn.close()
+
+    def serve():
+        srv.settimeout(0.5)
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+                threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+
+    threading.Thread(target=serve, daemon=True).start()
+    log_http(f"Synth auth TLS/SNI server listening on port {port}")
+
+    def stop():
+        stop_ev.set()
+        try:
+            srv.close()
+        except Exception:
+            pass
+
+    return port, stop
+
+
 def pick_device() -> tuple[str, str]:
     rt = json.loads(sh(["xcrun", "simctl", "list", "runtimes", "-j"], check=True).stdout)["runtimes"]
     ios = [r for r in rt if r.get("isAvailable") and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS")]
@@ -164,6 +410,7 @@ def main():
             ("disasm.txt", 32000, False),
             ("xrefs.txt", 64000, True),
             ("roblox_clean.log", 16000, True),
+            ("synth_http.log", 8000, True),
             ("port.log", 4000, False),
             ("stdout.txt", 3000, False),
             ("stderr.txt", 3000, False),
@@ -187,6 +434,9 @@ def main():
     res["prepare_s"] = round(time.time() - t0)
     exe = res["prepare"]["executable"]
 
+    synth_port, stop_synth = start_synth_auth_server(work / "sim" / APP, out)
+    res["synth_port"] = synth_port
+
     runtime, devtype = pick_device()
     res["runtime"], res["device"] = runtime, devtype
     udid = sh(["xcrun", "simctl", "create", "rbxtest", devtype, runtime], check=True).stdout.strip()
@@ -194,12 +444,14 @@ def main():
     sh(["xcrun", "simctl", "bootstatus", udid, "-b"], check=True)
     r = sh(["xcrun", "simctl", "install", udid, work / "sim" / APP])
     if r.returncode != 0:
+        stop_synth()
         res["result"] = "install failed"
         res["install_error"] = (r.stdout + r.stderr)[-4000:]
         return finish()
 
     env = dict(os.environ)
     child = {"RBXPORT_LOG": str(out / "port.log"), "RBXPORT_SYNTH_AUTH": "1",
+             "RBXPORT_SYNTH_PORT": str(synth_port),
              "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
              # Metal API validation errors (warnings disabled so redundant-set spam does not drown the log).
              "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "ignore"}
@@ -292,6 +544,7 @@ def main():
     for f in out.glob("*.txt"):
         if f.stat().st_size > 3_000_000:
             f.write_text(f.read_text(errors="replace")[-3_000_000:])
+    stop_synth()
     sh(["xcrun", "simctl", "shutdown", udid])
     sh(["xcrun", "simctl", "delete", udid])
     try:
