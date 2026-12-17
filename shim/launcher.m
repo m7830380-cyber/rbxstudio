@@ -108,8 +108,17 @@ static void install_crash_reporter(const struct mach_header *hdr) {
     say("launcher: no-op crash reporter at slot 0x%llx", slot);
 }
 
+extern void rbx_run_launcher_ui(void);
+static void *g_qios;
+
 static int studio_main(int argc, char **argv) {
-    say("launcher: entering Studio main (argc=%d)", argc);
+    rbx_run_launcher_ui();
+    if (g_qios) {
+        void (*install_ctrl)(void) = (void (*)(void))dlsym(g_qios, "rbx_install_mobile_controls_delayed");
+        if (install_ctrl) install_ctrl();
+    }
+    say("launcher: entering Studio main (argc=%d, QT_SCALE_FACTOR=%s, MOBILE_CONTROLS=%s)",
+        argc, getenv("QT_SCALE_FACTOR") ?: "-", getenv("RBXPORT_MOBILE_CONTROLS") ?: "-");
     int r = g_entry(argc, argv, environ, g_apple);
     say("launcher: Studio main returned %d", r);
     return r;
@@ -129,6 +138,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
             return 70;
         }
         qios = load([dir stringByAppendingPathComponent:@"Frameworks/libqios.dylib"]);
+        g_qios = qios;
         void *core = load([dir stringByAppendingPathComponent:@"RobloxStudioCore"]);
         report_allocators(core);
 

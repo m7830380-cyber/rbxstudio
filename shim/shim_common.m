@@ -1,5 +1,6 @@
 // Logging, message-absorbing stub classes and process boot for the ported Studio.
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "shim_common.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <execinfo.h>
@@ -717,9 +718,13 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
     if (!layer) return;
     id real = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("layer"));
     if (layer == real) return;
+    id prev = objc_getAssociatedObject(self, &kHostedLayer);
+    if (prev && prev != layer) {
+        ((void (*)(id, SEL))objc_msgSend)(prev, sel_registerName("removeFromSuperlayer"));
+    }
     shim_log("setLayer: %s on %s (hosted as sublayer)", object_getClassName(layer), class_getName(cls));
     objc_setAssociatedObject(self, &kHostedLayer, layer, OBJC_ASSOCIATION_RETAIN);
-    ((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addSublayer:"), layer);
+    ((void (*)(id, SEL, id, unsigned))objc_msgSend)(real, sel_registerName("insertSublayer:atIndex:"), layer, 0u);
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
     ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), b);
     for (Class c = cls; c; c = class_getSuperclass(c))
@@ -733,6 +738,173 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
         objc_registerClassPair(sub);
     }
     object_setClass(self, sub);
+}
+
+// ---- Red UI (#CF1748 / rgb(207, 23, 72)) sentinel background fix ----
+// Studio's unstyled Qt docking chrome / QMainWindow backing surface renders a crimson sentinel
+// color (#CF1748) behind Metal docks on iOS. Detect and remap it to neutral Studio light-gray
+// (#ECEDF0) across CALayer.contents (QIOSBackingStore CGImage), CALayer/UIView backgroundColor,
+// and Metal render pass clearColor.
+static inline bool is_crimson_rgb8(int r, int g, int b) {
+    return (r >= 198 && r <= 216 && g >= 14 && g <= 34 && b >= 62 && b <= 82);
+}
+static inline bool is_crimson_rgbf(double r, double g, double b) {
+    return (r >= 0.77 && r <= 0.85 && g >= 0.05 && g <= 0.14 && b >= 0.24 && b <= 0.33);
+}
+static CGColorRef neutral_cgcolor(void) {
+    static CGColorRef c;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGFloat comps[4] = { 0.925, 0.929, 0.941, 1.0 };
+        c = CGColorCreate(cs, comps);
+        CGColorSpaceRelease(cs);
+    });
+    return c;
+}
+static bool cgcolor_is_crimson(CGColorRef col) {
+    if (!col) return false;
+    size_t n = CGColorGetNumberOfComponents(col);
+    const CGFloat *c = CGColorGetComponents(col);
+    if (!c || n < 3) return false;
+    return is_crimson_rgbf(c[0], c[1], c[2]);
+}
+static IMP g_orig_layer_setbg, g_orig_layer_setcontents, g_orig_view_setbg;
+static void shim_layer_setbg(id self, SEL _cmd, CGColorRef col) {
+    if (cgcolor_is_crimson(col)) {
+        SHIM_ONCE("red-ui: remapped #CF1748 in CALayer.setBackgroundColor:");
+        col = neutral_cgcolor();
+    }
+    ((void (*)(id, SEL, CGColorRef))g_orig_layer_setbg)(self, _cmd, col);
+}
+static void shim_view_setbg(id self, SEL _cmd, id uicol) {
+    if (uicol) {
+        CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(uicol, sel_registerName("CGColor"));
+        if (cgcolor_is_crimson(cg)) {
+            SHIM_ONCE("red-ui: remapped #CF1748 in UIView.setBackgroundColor:");
+            uicol = ((id (*)(Class, SEL, CGColorRef))objc_msgSend)(
+                objc_getClass("UIColor"), sel_registerName("colorWithCGColor:"), neutral_cgcolor());
+        }
+    }
+    ((void (*)(id, SEL, id))g_orig_view_setbg)(self, _cmd, uicol);
+}
+static CGImageRef remap_crimson_cgimage(CGImageRef img) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    size_t bpp = CGImageGetBitsPerPixel(img), bpc = CGImageGetBitsPerComponent(img);
+    size_t bpr = CGImageGetBytesPerRow(img);
+    if (w < 32 || h < 32 || bpp != 32 || bpc != 8 || bpr < w * 4) return NULL;
+    CGDataProviderRef prov = CGImageGetDataProvider(img);
+    if (!prov) return NULL;
+    CFDataRef data = CGDataProviderCopyData(prov);
+    if (!data) return NULL;
+    const uint8_t *src = CFDataGetBytePtr(data);
+    size_t len = (size_t)CFDataGetLength(data);
+    if (!src || len < h * bpr) { CFRelease(data); return NULL; }
+
+    CGBitmapInfo bi = CGImageGetBitmapInfo(img);
+    bool little = (bi & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
+    CGImageAlphaInfo ai = (CGImageAlphaInfo)(bi & kCGBitmapAlphaInfoMask);
+    // Determine byte offsets of R, G, B in each 4-byte pixel
+    int rOff = 0, gOff = 1, bOff = 2;
+    if (little) {
+        if (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaFirst || ai == kCGImageAlphaNoneSkipFirst) {
+            bOff = 0; gOff = 1; rOff = 2; // BGRA (standard Qt Format_ARGB32_Premultiplied / Format_RGB32)
+        } else {
+            bOff = 1; gOff = 2; rOff = 3; // ABGR
+        }
+    } else {
+        if (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaFirst || ai == kCGImageAlphaNoneSkipFirst) {
+            rOff = 1; gOff = 2; bOff = 3; // ARGB
+        } else {
+            rOff = 0; gOff = 1; bOff = 2; // RGBA
+        }
+    }
+
+    // Fast O(1) 9-point probe so non-crimson backing stores pay near-zero cost
+    static const double pts[9][2] = {
+        {0.15, 0.30}, {0.50, 0.30}, {0.85, 0.30},
+        {0.15, 0.55}, {0.50, 0.55}, {0.85, 0.55},
+        {0.15, 0.85}, {0.50, 0.85}, {0.85, 0.85},
+    };
+    int hits = 0;
+    for (int i = 0; i < 9; i++) {
+        size_t px = (size_t)(pts[i][0] * (double)w);
+        size_t py = (size_t)(pts[i][1] * (double)h);
+        if (px >= w) px = w - 1;
+        if (py >= h) py = h - 1;
+        const uint8_t *p = src + py * bpr + px * 4;
+        if (is_crimson_rgb8(p[rOff], p[gOff], p[bOff])) hits++;
+    }
+    if (hits == 0) { CFRelease(data); return NULL; }
+
+    SHIM_ONCE("red-ui: remapping #CF1748 in CALayer.setContents: CGImage");
+    CFMutableDataRef mdata = CFDataCreateMutableCopy(NULL, (CFIndex)len, data);
+    CFRelease(data);
+    if (!mdata) return NULL;
+    uint8_t *dst = CFDataGetMutableBytePtr(mdata);
+    for (size_t y = 0; y < h; y++) {
+        uint8_t *row = dst + y * bpr;
+        for (size_t x = 0; x < w; x++) {
+            uint8_t *p = row + x * 4;
+            if (is_crimson_rgb8(p[rOff], p[gOff], p[bOff])) {
+                p[rOff] = 236;
+                p[gOff] = 237;
+                p[bOff] = 240;
+            }
+        }
+    }
+    CGDataProviderRef newProv = CGDataProviderCreateWithCFData(mdata);
+    CFRelease(mdata);
+    if (!newProv) return NULL;
+    CGImageRef out = CGImageCreate(w, h, bpc, bpp, bpr, CGImageGetColorSpace(img), bi,
+                                   newProv, CGImageGetDecode(img), CGImageGetShouldInterpolate(img),
+                                   CGImageGetRenderingIntent(img));
+    CGDataProviderRelease(newProv);
+    return out;
+}
+static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
+    if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+        CGImageRef fixed = remap_crimson_cgimage((__bridge CGImageRef)contents);
+        if (fixed) {
+            ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
+            CGImageRelease(fixed);
+            return;
+        }
+    }
+    ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, contents);
+}
+static void dump_layer_tree_once(id layer, int depth) {
+    if (!layer || depth > 5) return;
+    CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("frame"));
+    if (f.size.width < 4 || f.size.height < 4) return;
+    CGColorRef bg = ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, sel_registerName("backgroundColor"));
+    id contents = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("contents"));
+    char bgbuf[64] = "none";
+    if (bg && CGColorGetNumberOfComponents(bg) >= 3) {
+        const CGFloat *c = CGColorGetComponents(bg);
+        snprintf(bgbuf, sizeof bgbuf, "rgb(%.0f,%.0f,%.0f)", c[0]*255, c[1]*255, c[2]*255);
+    }
+    shim_log("layer[%d] %s frame=(%.0f,%.0f %.0fx%.0f) bg=%s contents=%s",
+             depth, object_getClassName(layer), f.origin.x, f.origin.y, f.size.width, f.size.height,
+             bgbuf, contents ? "yes" : "no");
+    NSArray *subs = ((NSArray *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("sublayers"));
+    for (id s in subs) dump_layer_tree_once(s, depth + 1);
+}
+static void schedule_layer_diag(void) {
+    if (!getenv("RBXPORT_SYNTH_AUTH")) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            Class appCls = NSClassFromString(@"UIApplication");
+            if (!appCls) return;
+            id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+            NSArray *wins = app ? ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
+            for (id w in wins) {
+                id lyr = ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("layer"));
+                dump_layer_tree_once(lyr, 0);
+            }
+        });
+    });
 }
 static void view_set_wants_layer(id self, SEL _cmd, BOOL on) {}
 static BOOL view_wants_layer(id self, SEL _cmd) { return YES; }
@@ -770,6 +942,25 @@ static void hook_appkit_views(void) {
         class_addMethod(v, sel_registerName("wantsLayer"), (IMP)view_wants_layer, "c@:");
         class_addMethod(v, sel_registerName("backingScaleFactor"), (IMP)view_backing_scale, "d@:");
         class_addMethod(v, sel_registerName("addSubview:positioned:relativeTo:"), (IMP)view_add_subview_positioned, "v@:@q@");
+        Method mvbg = class_getInstanceMethod(v, sel_registerName("setBackgroundColor:"));
+        if (mvbg) {
+            g_orig_view_setbg = method_getImplementation(mvbg);
+            class_replaceMethod(v, sel_registerName("setBackgroundColor:"), (IMP)shim_view_setbg, method_getTypeEncoding(mvbg));
+        }
+        Class cal = objc_getClass("CALayer");
+        if (cal) {
+            Method mlbg = class_getInstanceMethod(cal, sel_registerName("setBackgroundColor:"));
+            if (mlbg) {
+                g_orig_layer_setbg = method_getImplementation(mlbg);
+                class_replaceMethod(cal, sel_registerName("setBackgroundColor:"), (IMP)shim_layer_setbg, method_getTypeEncoding(mlbg));
+            }
+            Method mlc = class_getInstanceMethod(cal, sel_registerName("setContents:"));
+            if (mlc) {
+                g_orig_layer_setcontents = method_getImplementation(mlc);
+                class_replaceMethod(cal, sel_registerName("setContents:"), (IMP)shim_layer_setcontents, method_getTypeEncoding(mlc));
+            }
+        }
+        schedule_layer_diag();
     }
     static const char *const wk_classes[] = { "WKPreferences", "WKWebView", "WKWebViewConfiguration" };
     for (int i = 0; i < 3; i++) {
@@ -1359,6 +1550,32 @@ static void patch_device(id dev) {
             add_noop(ec, "synchronizeTexture:slice:level:", (IMP)shim_noop_tex, "v@:@QQ");
             ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
             shim_log("blit encoder %s: managed sync calls are no-ops", class_getName(ec));
+        }
+        if (cb) {
+            id rpd0 = [[NSClassFromString(@"MTLRenderPassDescriptor") alloc] init];
+            if (rpd0) {
+                id ca = ((id (*)(id, SEL))objc_msgSend)(rpd0, sel_registerName("colorAttachments"));
+                id ca0 = ca ? ((id (*)(id, SEL, NSUInteger))objc_msgSend)(ca, sel_registerName("objectAtIndexedSubscript:"), 0) : nil;
+                if (ca0) {
+                    static IMP g_orig_setclear;
+                    if (!g_orig_setclear) {
+                        typedef struct { double r, g, b, a; } rbx_clear_t;
+                        Class cac = object_getClass(ca0);
+                        Method m = class_getInstanceMethod(cac, sel_registerName("setClearColor:"));
+                        if (m) {
+                            g_orig_setclear = method_getImplementation(m);
+                            IMP repl = imp_implementationWithBlock(^(id self_, rbx_clear_t cc) {
+                                if (is_crimson_rgbf(cc.r, cc.g, cc.b)) {
+                                    SHIM_ONCE("red-ui: remapped #CF1748 in MTL setClearColor:");
+                                    cc.r = 0.925; cc.g = 0.929; cc.b = 0.941;
+                                }
+                                ((void (*)(id, SEL, rbx_clear_t))g_orig_setclear)(self_, sel_registerName("setClearColor:"), cc);
+                            });
+                            class_replaceMethod(cac, sel_registerName("setClearColor:"), repl, method_getTypeEncoding(m));
+                        }
+                    }
+                }
+            }
         }
         if (g_metal_sim && cb) {
             id rpd = [[NSClassFromString(@"MTLRenderPassDescriptor") alloc] init];

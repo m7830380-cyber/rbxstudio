@@ -724,6 +724,8 @@ def cmd_shims(a):
     run(cc + ["-install_name", "@rpath/RbxShimCore.framework/RbxShimCore", "-framework", "Foundation",
               "-framework", "Security",
               "-framework", "Metal",
+              "-framework", "CoreGraphics",
+              "-framework", "QuartzCore",
               "-I", sdir / "src", sdir / "src" / "shim_common.m", sdir / "src" / "RbxShimCore.m",
               cxx_obj, "-lc++", "-o", core / "RbxShimCore"])
     (core / "Info.plist").write_bytes(framework_plist("RbxShimCore"))
@@ -1136,10 +1138,12 @@ def cmd_uikit(a):
             forced.append(qd / want)
     info["forced_objects"] = [f.name for f in forced]
     glue = qd / "qios_glue.o"
+    mobctrl = qd / "mobile_controls.o"
     qinc = qt / "include"
     vdir = next(d for d in sorted((qinc / "QtCore").iterdir()) if d.is_dir() and re.match(r"\d+\.\d+\.\d+$", d.name))
-    incs = [y for d in (qinc, qinc / "QtCore", vdir, vdir / "QtCore", qt / "mkspecs" / "macx-ios-clang") for y in ("-I", d)]
+    incs = [y for d in (qinc, qinc / "QtCore", qinc / "QtGui", vdir, vdir / "QtCore", qt / "mkspecs" / "macx-ios-clang") for y in ("-I", d)]
     run(cxx + ["-c", "-O1", "-std=c++17", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "qios_glue.cpp", "-o", glue])
+    run(cxx + ["-c", "-O1", "-std=c++17", "-fobjc-arc", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "mobile_controls.mm", "-o", mobctrl])
 
     libs = []
     for prl in [plug.with_suffix(".prl")] + sorted((qt / "lib").glob("libQt5*Support.prl")):
@@ -1159,7 +1163,7 @@ def cmd_uikit(a):
     base = cxx + ["-dynamiclib", "-install_name", "@rpath/libqios.dylib", "-Wl,-headerpad_max_install_names",
                   "-Wl,-rpath,@loader_path", "-Wl,-rpath,@executable_path/Frameworks",
                   "-Wl,-unexported_symbol,_main", "-F", app / "Frameworks", "-framework", "QtGui",
-                  "-framework", "QtCore", f"-Wl,-force_load,{plug}", glue, *forced,
+                  "-framework", "QtCore", f"-Wl,-force_load,{plug}", glue, mobctrl, *forced,
                   "-L", qt / "lib", "-L", qt / "plugins" / "platforms"]
     split = lambda xs: [y for x in xs for y in x.split(" ", 1)]
     tail = [y for f in sysfw for y in ("-framework", f)] + ["-lz", "-lc++", "-o", out]
@@ -1220,7 +1224,7 @@ def cmd_uikit(a):
     # (only the forced objects are meant to be). Two-level binding makes libqios use its own copy.
     mine = {x for x in run(["nm", "-gUj", out], quiet=True).stdout.split()}
     meant = set()
-    for f in forced + [glue]:
+    for f in forced + [glue, mobctrl]:
         meant |= set(run(["nm", "-gUj", f], quiet=True).stdout.split())
     studio_qt = set()
     for fw in ("QtCore", "QtGui"):
@@ -1256,8 +1260,9 @@ def cmd_uikit(a):
     mimalloc = sorted(str(f) for f in app.rglob("*mimalloc*") if f.is_file() and is_macho(f))
     info["mimalloc"] = [os.path.relpath(f, app) for f in mimalloc]
     run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
-         "-fobjc-arc", "-O1", "-framework", "Foundation", "-Wl,-rpath,@executable_path/Frameworks",
-         "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m",
+         "-fobjc-arc", "-O1", "-framework", "Foundation", "-framework", "UIKit",
+         "-Wl,-rpath,@executable_path/Frameworks",
+         "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m", REPO / "shim" / "launcher_ui.m",
          # Linked (not dlopened) so RbxShimCore loads at launch: dyld only honours __interpose
          # tuples from launch-time images.
          "-F", app / "Frameworks", "-framework", "RbxShimCore", *mimalloc, "-o", exe])
