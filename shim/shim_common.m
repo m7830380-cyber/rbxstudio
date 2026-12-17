@@ -1151,10 +1151,10 @@ static NSHTTPCookie *make_auth_cookie(NSString *name, NSString *val) {
 static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
     NSString *val = nil;
     if ([key isEqualToString:@"userid"]) val = @"12345678";
-    else if ([key isEqualToString:@".ROBLOSECURITY"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
-    else if ([key isEqualToString:@"oauth2RefreshToken"]) val = @"dummy_refresh_token";
-    else if ([key isEqualToString:@"accessToken"]) val = @"dummy_access_token";
-    else if ([key isEqualToString:@"Cookies"]) val = @"[{\"name\":\".ROBLOSECURITY\",\"value\":\"dummy\",\"domain\":\".roblox.com\",\"path\":\"/\"}]";
+    else if ([key isEqualToString:@".ROBLOSECURITY"] || [key isEqualToString:@".ROBLOSECURITY12345678"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
+    else if ([key isEqualToString:@"oauth2RefreshToken"] || [key isEqualToString:@"oauth2RefreshToken12345678"]) val = @"dummy_refresh_token";
+    else if ([key isEqualToString:@"accessToken"] || [key isEqualToString:@"accessToken12345678"]) val = @"dummy_access_token";
+    else if ([key isEqualToString:@"Cookies"]) val = @".ROBLOSECURITY";
     if (!val) return nil;
     NSMutableArray<NSHTTPCookie *> *out = [NSMutableArray arrayWithCapacity:3];
     for (NSString *n in @[key,
@@ -1166,8 +1166,12 @@ static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
     return out;
 }
 static NSArray<NSHTTPCookie *> *all_auth_cookies(void) {
-    NSMutableArray<NSHTTPCookie *> *arr = [NSMutableArray arrayWithCapacity:5];
-    for (NSString *k in @[@"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies"]) {
+    NSArray<NSString *> *keys = @[
+        @"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies",
+        @".ROBLOSECURITY12345678", @"oauth2RefreshToken12345678", @"accessToken12345678",
+    ];
+    NSMutableArray<NSHTTPCookie *> *arr = [NSMutableArray arrayWithCapacity:keys.count * 3];
+    for (NSString *k in keys) {
         NSArray<NSHTTPCookie *> *c = auth_cookies_dict(k);
         if (c) [arr addObjectsFromArray:c];
     }
