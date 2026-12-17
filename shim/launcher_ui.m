@@ -368,7 +368,7 @@ static void rbx_hook_did_finish_launching(id self, SEL _cmd, NSNotification *not
     }
     UIWindow *win = scene ? [[UIWindow alloc] initWithWindowScene:scene]
                           : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    if (CGRectIsEmpty(win.bounds)) {
+    if (win.bounds.size.width <= 0.0 || win.bounds.size.height <= 0.0) {
         win.frame = UIScreen.mainScreen.bounds;
     }
     win.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:1.0];
