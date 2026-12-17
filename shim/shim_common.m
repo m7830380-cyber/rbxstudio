@@ -792,116 +792,107 @@ static bool is_high_sat_debug_rgb8(uint8_t r, uint8_t g, uint8_t b) {
 }
 static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
-    size_t bpp = CGImageGetBitsPerPixel(img), bpc = CGImageGetBitsPerComponent(img);
-    size_t bpr = CGImageGetBytesPerRow(img);
-    if (w < 300 || h < 200 || bpp != 32 || bpc != 8 || bpr < w * 4) return NULL;
-    CGDataProviderRef prov = CGImageGetDataProvider(img);
-    if (!prov) return NULL;
-    CFDataRef data = CGDataProviderCopyData(prov);
-    if (!data) return NULL;
-    const uint8_t *src = CFDataGetBytePtr(data);
-    size_t len = (size_t)CFDataGetLength(data);
-    if (!src || len < h * bpr) { CFRelease(data); return NULL; }
+    if (w < 300 || h < 200) return NULL;
+    static CGColorSpaceRef cs;
+    static dispatch_once_t csOnce;
+    dispatch_once(&csOnce, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
+    const CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
 
-    CGBitmapInfo bi = CGImageGetBitmapInfo(img);
-    bool little = (bi & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
-    CGImageAlphaInfo ai = (CGImageAlphaInfo)(bi & kCGBitmapAlphaInfoMask);
-    // Determine byte offsets of R, G, B in each 4-byte pixel
-    int rOff = 0, gOff = 1, bOff = 2;
-    if (little) {
-        if (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaFirst || ai == kCGImageAlphaNoneSkipFirst) {
-            bOff = 0; gOff = 1; rOff = 2; // BGRA (standard Qt Format_ARGB32_Premultiplied / Format_RGB32)
-        } else {
-            bOff = 1; gOff = 2; rOff = 3; // ABGR
-        }
-    } else {
-        if (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaFirst || ai == kCGImageAlphaNoneSkipFirst) {
-            rOff = 1; gOff = 2; bOff = 3; // ARGB
-        } else {
-            rOff = 0; gOff = 1; bOff = 2; // RGBA
-        }
-    }
+    // Format-agnostic O(1) 12x12 probe via CGBitmapContext.
+    enum { P = 12, PN = P * P };
+    uint32_t probe[PN];
+    memset(probe, 0, sizeof(probe));
+    CGContextRef pctx = CGBitmapContextCreate(probe, P, P, 8, P * 4, cs, bi);
+    if (!pctx) return NULL;
+    CGContextSetInterpolationQuality(pctx, kCGInterpolationNone);
+    CGContextSetBlendMode(pctx, kCGBlendModeCopy);
+    CGContextDrawImage(pctx, CGRectMake(0, 0, P, P), img);
+    CGContextRelease(pctx);
 
-    // Fast O(1) 9-point probe: Studio paints QMainWindow's backing store with a random
-    // high-saturation color (e.g. #CF1748 red, #651AC8 purple) each launch.
-    static const double pts[9][2] = {
-        {0.15, 0.30}, {0.50, 0.30}, {0.85, 0.30},
-        {0.15, 0.55}, {0.50, 0.55}, {0.85, 0.55},
-        {0.15, 0.85}, {0.50, 0.85}, {0.85, 0.85},
-    };
-    uint8_t sr[9], sg[9], sb[9];
-    for (int i = 0; i < 9; i++) {
-        size_t px = (size_t)(pts[i][0] * (double)w);
-        size_t py = (size_t)(pts[i][1] * (double)h);
-        if (px >= w) px = w - 1;
-        if (py >= h) py = h - 1;
-        const uint8_t *p = src + py * bpr + px * 4;
-        sr[i] = p[rOff]; sg[i] = p[gOff]; sb[i] = p[bOff];
-    }
     int bestCnt = 0;
     uint8_t tr = 0, tg = 0, tb = 0;
-    for (int i = 0; i < 9; i++) {
-        if (!is_high_sat_debug_rgb8(sr[i], sg[i], sb[i])) continue;
+    for (int i = 0; i < PN; i++) {
+        uint32_t v = probe[i];
+        uint8_t b = (uint8_t)(v & 0xFF);
+        uint8_t g = (uint8_t)((v >> 8) & 0xFF);
+        uint8_t r = (uint8_t)((v >> 16) & 0xFF);
+        if (!is_high_sat_debug_rgb8(r, g, b)) continue;
         int cnt = 0;
-        for (int j = 0; j < 9; j++) {
-            if (abs((int)sr[j] - (int)sr[i]) <= 3 &&
-                abs((int)sg[j] - (int)sg[i]) <= 3 &&
-                abs((int)sb[j] - (int)sb[i]) <= 3) cnt++;
+        for (int j = 0; j < PN; j++) {
+            uint32_t vj = probe[j];
+            int bj = (int)(vj & 0xFF);
+            int gj = (int)((vj >> 8) & 0xFF);
+            int rj = (int)((vj >> 16) & 0xFF);
+            if (abs(rj - (int)r) <= 4 && abs(gj - (int)g) <= 4 && abs(bj - (int)b) <= 4) cnt++;
         }
         if (cnt > bestCnt) {
             bestCnt = cnt;
-            tr = sr[i]; tg = sg[i]; tb = sb[i];
+            tr = r; tg = g; tb = b;
         }
     }
-    if (bestCnt < 3) { CFRelease(data); return NULL; }
+    if (bestCnt < 18) return NULL;
 
     {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            shim_log("red-ui: remapping solid debug bg rgb(%u,%u,%u) (hits=%d/9) -> #ECEDF0 in %zux%zu CGImage",
-                     tr, tg, tb, bestCnt, w, h);
+            shim_log("red-ui: remapping solid debug bg rgb(%u,%u,%u) (hits=%d/%d) -> #ECEDF0 in %zux%zu CGImage",
+                     tr, tg, tb, bestCnt, PN, w, h);
         }
     }
-    CFMutableDataRef mdata = CFDataCreateMutableCopy(NULL, (CFIndex)len, data);
-    CFRelease(data);
-    if (!mdata) return NULL;
-    uint8_t *dst = CFDataGetMutableBytePtr(mdata);
-    for (size_t y = 0; y < h; y++) {
-        uint8_t *row = dst + y * bpr;
-        for (size_t x = 0; x < w; x++) {
-            uint8_t *p = row + x * 4;
-            if (abs((int)p[rOff] - (int)tr) <= 4 &&
-                abs((int)p[gOff] - (int)tg) <= 4 &&
-                abs((int)p[bOff] - (int)tb) <= 4) {
-                p[rOff] = 236;
-                p[gOff] = 237;
-                p[bOff] = 240;
-            }
+
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
+    if (!ctx) return NULL;
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+    uint32_t *px = (uint32_t *)CGBitmapContextGetData(ctx);
+    if (!px) { CGContextRelease(ctx); return NULL; }
+    const size_t total = w * h;
+    for (size_t i = 0; i < total; i++) {
+        uint32_t v = px[i];
+        int b = (int)(v & 0xFF);
+        int g = (int)((v >> 8) & 0xFF);
+        int r = (int)((v >> 16) & 0xFF);
+        if (abs(r - (int)tr) <= 6 && abs(g - (int)tg) <= 6 && abs(b - (int)tb) <= 6) {
+            px[i] = (v & 0xFF000000u) | 0x00ECEDF0u;
         }
     }
-    CGDataProviderRef newProv = CGDataProviderCreateWithCFData(mdata);
-    CFRelease(mdata);
-    if (!newProv) return NULL;
-    CGImageRef out = CGImageCreate(w, h, bpc, bpp, bpr, CGImageGetColorSpace(img), bi,
-                                   newProv, CGImageGetDecode(img), CGImageGetShouldInterpolate(img),
-                                   CGImageGetRenderingIntent(img));
-    CGDataProviderRelease(newProv);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
     return out;
 }
 static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
-    if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
-        CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
-        if (fixed) {
-            ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
-            CGImageRelease(fixed);
-            return;
+    if (contents) {
+        bool isCG = (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID());
+        if (getenv("RBXPORT_SYNTH_AUTH")) {
+            static int seen_cnt = 0;
+            if (isCG) {
+                size_t w = CGImageGetWidth((__bridge CGImageRef)contents);
+                size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
+                if (w >= 300 && h >= 200 && seen_cnt < 3) {
+                    seen_cnt++;
+                    shim_log("red-ui: setContents CGImage %zux%zu bpp=%zu bpc=%zu",
+                             w, h, CGImageGetBitsPerPixel((__bridge CGImageRef)contents),
+                             CGImageGetBitsPerComponent((__bridge CGImageRef)contents));
+                }
+            } else if (seen_cnt < 3) {
+                seen_cnt++;
+                shim_log("red-ui: setContents non-CGImage class=%s", object_getClassName(contents));
+            }
+        }
+        if (isCG) {
+            CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
+            if (fixed) {
+                ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
+                CGImageRelease(fixed);
+                return;
+            }
         }
     }
     ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, contents);
 }
 static void dump_layer_tree_once(id layer, int depth) {
-    if (!layer || depth > 5) return;
+    if (!layer || depth > 8) return;
     CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("frame"));
     if (f.size.width < 4 || f.size.height < 4) return;
     CGColorRef bg = ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, sel_registerName("backgroundColor"));
@@ -911,9 +902,18 @@ static void dump_layer_tree_once(id layer, int depth) {
         const CGFloat *c = CGColorGetComponents(bg);
         snprintf(bgbuf, sizeof bgbuf, "rgb(%.0f,%.0f,%.0f)", c[0]*255, c[1]*255, c[2]*255);
     }
+    char cbuf[96] = "no";
+    if (contents) {
+        if (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+            CGImageRef ci = (__bridge CGImageRef)contents;
+            snprintf(cbuf, sizeof cbuf, "CGImage(%zux%zu)", CGImageGetWidth(ci), CGImageGetHeight(ci));
+        } else {
+            snprintf(cbuf, sizeof cbuf, "%s", object_getClassName(contents));
+        }
+    }
     shim_log("layer[%d] %s frame=(%.0f,%.0f %.0fx%.0f) bg=%s contents=%s",
              depth, object_getClassName(layer), f.origin.x, f.origin.y, f.size.width, f.size.height,
-             bgbuf, contents ? "yes" : "no");
+             bgbuf, cbuf);
     NSArray *subs = ((NSArray *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("sublayers"));
     for (id s in subs) dump_layer_tree_once(s, depth + 1);
 }
@@ -976,6 +976,13 @@ static void hook_appkit_views(void) {
         }
         Class cal = objc_getClass("CALayer");
         if (cal) {
+            // CALayer's @dynamic properties are resolved lazily via +resolveInstanceMethod:;
+            // touch them on a throwaway layer so class_getInstanceMethod finds them.
+            id tmp = [[cal alloc] init];
+            if (tmp) {
+                ((void (*)(id, SEL, id))objc_msgSend)(tmp, sel_registerName("setContents:"), nil);
+                ((void (*)(id, SEL, CGColorRef))objc_msgSend)(tmp, sel_registerName("setBackgroundColor:"), NULL);
+            }
             Method mlbg = class_getInstanceMethod(cal, sel_registerName("setBackgroundColor:"));
             if (mlbg) {
                 g_orig_layer_setbg = method_getImplementation(mlbg);
@@ -985,6 +992,9 @@ static void hook_appkit_views(void) {
             if (mlc) {
                 g_orig_layer_setcontents = method_getImplementation(mlc);
                 class_replaceMethod(cal, sel_registerName("setContents:"), (IMP)shim_layer_setcontents, method_getTypeEncoding(mlc));
+            }
+            if (getenv("RBXPORT_SYNTH_AUTH")) {
+                shim_log("red-ui: hooked CALayer mlbg=%p mlc=%p", (void *)mlbg, (void *)mlc);
             }
         }
         schedule_layer_diag();
