@@ -30,7 +30,7 @@ static void apply_launch_env(double scale, BOOL mobileControls) {
 @property (nonatomic, strong) UISegmentedControl *presetControl;
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISwitch *controlsSwitch;
-@property (nonatomic, strong) UIButton *copyLogBtn;
+@property (nonatomic, strong) UIButton *logCopyBtn;
 @property (nonatomic, assign) double currentScale;
 @property (nonatomic, copy) void (^onLaunch)(double scale, BOOL mobileControls);
 @end
@@ -169,14 +169,14 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     utilRow.distribution = UIStackViewDistributionFillEqually;
     utilRow.spacing = 10.0;
 
-    self.copyLogBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.copyLogBtn setTitle:@"Copy Last Log" forState:UIControlStateNormal];
-    [self.copyLogBtn setTitleColor:[UIColor colorWithWhite:0.88 alpha:1.0] forState:UIControlStateNormal];
-    self.copyLogBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
-    self.copyLogBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-    self.copyLogBtn.layer.cornerRadius = 10.0;
-    [self.copyLogBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
-    [self.copyLogBtn addTarget:self action:@selector(copyLogTapped:) forControlEvents:UIControlEventTouchUpInside];
+    self.logCopyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.logCopyBtn setTitle:@"Copy Last Log" forState:UIControlStateNormal];
+    [self.logCopyBtn setTitleColor:[UIColor colorWithWhite:0.88 alpha:1.0] forState:UIControlStateNormal];
+    self.logCopyBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    self.logCopyBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    self.logCopyBtn.layer.cornerRadius = 10.0;
+    [self.logCopyBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.logCopyBtn addTarget:self action:@selector(copyLogTapped:) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [resetBtn setTitle:@"Reset Defaults" forState:UIControlStateNormal];
@@ -187,7 +187,7 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     [resetBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
     [resetBtn addTarget:self action:@selector(resetTapped:) forControlEvents:UIControlEventTouchUpInside];
 
-    [utilRow addArrangedSubview:self.copyLogBtn];
+    [utilRow addArrangedSubview:self.logCopyBtn];
     [utilRow addArrangedSubview:resetBtn];
     [stack addArrangedSubview:utilRow];
 
@@ -292,12 +292,12 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     }
     if (content.length > 0) {
         UIPasteboard.generalPasteboard.string = content;
-        [self.copyLogBtn setTitle:@"Copied!" forState:UIControlStateNormal];
+        [self.logCopyBtn setTitle:@"Copied!" forState:UIControlStateNormal];
     } else {
-        [self.copyLogBtn setTitle:@"No Log Found" forState:UIControlStateNormal];
+        [self.logCopyBtn setTitle:@"No Log Found" forState:UIControlStateNormal];
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self.copyLogBtn setTitle:@"Copy Last Log" forState:UIControlStateNormal];
+        [self.logCopyBtn setTitle:@"Copy Last Log" forState:UIControlStateNormal];
     });
 }
 
