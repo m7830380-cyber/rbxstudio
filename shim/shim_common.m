@@ -1077,8 +1077,8 @@ id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 id MTLCreateSystemDefaultDevice(void) {
     void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_NOLOAD);
     if (!metal) metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
-    id (*real)(void) __attribute__((ns_returns_retained)) = metal ? (id (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
-    id d = (real && (void *)real != (void *)MTLCreateSystemDefaultDevice) ? real() : nil;
+    CFTypeRef (*real)(void) = metal ? (CFTypeRef (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+    id d = (real && (void *)real != (void *)MTLCreateSystemDefaultDevice) ? CFBridgingRelease(real()) : nil;
     patch_device(d);
     return d;
 }
