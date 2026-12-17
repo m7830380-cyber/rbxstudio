@@ -591,6 +591,17 @@ static double view_backing_scale(id self, SEL _cmd) {
     id screen = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIScreen"), sel_registerName("mainScreen"));
     return ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
 }
+// AppKit's -[NSView addSubview:positioned:relativeTo:] (NSWindowAbove=1, NSWindowBelow=-1).
+static void view_add_subview_positioned(id self, SEL _cmd, id view, long place, id other) {
+    if (!view) return;
+    if (other && place == 1) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(self, sel_registerName("insertSubview:aboveSubview:"), view, other);
+    } else if (other && place == -1) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(self, sel_registerName("insertSubview:belowSubview:"), view, other);
+    } else {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("addSubview:"), view);
+    }
+}
 // WebKit on iOS rejects macOS-only preference keys (backspaceKeyNavigationEnabled, ...) with
 // NSUnknownKeyException; ignore them.
 static void wk_set_undefined(id self, SEL _cmd, id value, NSString *key) {
@@ -606,6 +617,7 @@ static void hook_appkit_views(void) {
         class_addMethod(v, sel_registerName("setWantsLayer:"), (IMP)view_set_wants_layer, "v@:c");
         class_addMethod(v, sel_registerName("wantsLayer"), (IMP)view_wants_layer, "c@:");
         class_addMethod(v, sel_registerName("backingScaleFactor"), (IMP)view_backing_scale, "d@:");
+        class_addMethod(v, sel_registerName("addSubview:positioned:relativeTo:"), (IMP)view_add_subview_positioned, "v@:@q@");
     }
     Class wk = objc_getClass("WKPreferences");
     if (wk && !wk_done) {
@@ -1122,14 +1134,14 @@ __attribute__((constructor)) static void rbxport_hook_display_link(void) {
     _dyld_register_func_for_add_image(display_link_image_added);
 }
 
-// ---- Seed synthetic RobloxStudioAuth cookies in NSHTTPCookieStorage ----
+// ---- Seed synthetic RobloxStudioAuth cookies in NSHTTPCookieStorage (when RBXPORT_SYNTH_AUTH=1) ----
 static IMP g_orig_cookies_for_url;
 static IMP g_orig_cookies;
 static NSHTTPCookie *make_auth_cookie(NSString *key, NSString *val) {
     return [NSHTTPCookie cookieWithProperties:@{
-        NSHTTPCookieOriginURL: [NSURL URLWithString:[@"https://www.roblox.com/RobloxStudioAuth/" stringByAppendingString:key]],
+        NSHTTPCookieOriginURL: @"https://www.roblox.com/RobloxStudioAuth",
         NSHTTPCookieDomain: @"www.roblox.com",
-        NSHTTPCookiePath: [@"/RobloxStudioAuth/" stringByAppendingString:key],
+        NSHTTPCookiePath: @"/RobloxStudioAuth",
         NSHTTPCookieName: key,
         NSHTTPCookieValue: val,
         NSHTTPCookieSecure: @"TRUE",
@@ -1146,13 +1158,25 @@ static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
     NSHTTPCookie *c = make_auth_cookie(key, val);
     return c ? @[c] : nil;
 }
+static NSArray<NSHTTPCookie *> *all_auth_cookies(void) {
+    NSMutableArray<NSHTTPCookie *> *arr = [NSMutableArray arrayWithCapacity:5];
+    for (NSString *k in @[@"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies"]) {
+        NSArray<NSHTTPCookie *> *c = auth_cookies_dict(k);
+        if (c) [arr addObjectsFromArray:c];
+    }
+    return arr;
+}
 static NSArray<NSHTTPCookie *> *shim_cookies_for_url(id self, SEL _cmd, NSURL *url) {
     NSArray<NSHTTPCookie *> *orig = ((NSArray<NSHTTPCookie *> *(*)(id, SEL, NSURL *))g_orig_cookies_for_url)(self, _cmd, url);
     NSString *abs = url.absoluteString ?: @"";
     if ([abs containsString:@"RobloxStudioAuth"]) {
         shim_log("cookiesForURL: %s -> orig=%lu", abs.UTF8String, (unsigned long)orig.count);
         if (orig.count == 0) {
-            NSArray<NSHTTPCookie *> *synth = auth_cookies_dict(url.lastPathComponent ?: @"");
+            NSString *last = url.lastPathComponent ?: @"";
+            if ([last isEqualToString:@"RobloxStudioAuth"] || last.length == 0) {
+                return all_auth_cookies();
+            }
+            NSArray<NSHTTPCookie *> *synth = auth_cookies_dict(last);
             if (synth) return synth;
         }
     }
@@ -1165,10 +1189,10 @@ static NSArray<NSHTTPCookie *> *shim_cookies(id self, SEL _cmd) {
     return orig;
 }
 __attribute__((constructor)) static void rbxport_hook_cookies(void) {
+    const char *synth = getenv("RBXPORT_SYNTH_AUTH");
+    if (!synth || *synth != '1') return;
     NSHTTPCookieStorage *st = [NSHTTPCookieStorage sharedHTTPCookieStorage];
-    for (NSString *k in @[@"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies"]) {
-        for (NSHTTPCookie *c in auth_cookies_dict(k)) [st setCookie:c];
-    }
+    for (NSHTTPCookie *c in all_auth_cookies()) [st setCookie:c];
     shim_log("seeded %lu cookies in sharedHTTPCookieStorage", (unsigned long)st.cookies.count);
     Class cls = [NSHTTPCookieStorage class];
     Method m = class_getInstanceMethod(cls, @selector(cookiesForURL:));

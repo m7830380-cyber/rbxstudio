@@ -199,7 +199,8 @@ def main():
         return finish()
 
     env = dict(os.environ)
-    child = {"RBXPORT_LOG": str(out / "port.log"), "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
+    child = {"RBXPORT_LOG": str(out / "port.log"), "RBXPORT_SYNTH_AUTH": "1",
+             "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
              # Metal API validation errors (warnings disabled so redundant-set spam does not drown the log).
              "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "ignore"}
     for kv in a.env.split():
@@ -597,12 +598,12 @@ def disasm_crash(app: Path, out: Path):
                     disasm_range("createDeviceMetal_fn 0x103af1b90", 0x103af1b90, 0x103af1e00)
                     # Inspect first metallib header in shader pack
                     import glob as _glob
-                    for sp in sorted(_glob.glob(os.path.join(app_path, "**/*metal*"), recursive=True))[:10]:
+                    for sp in sorted(_glob.glob(os.path.join(str(app), "**/*metal*"), recursive=True))[:10]:
                         if os.path.isfile(sp):
                             with open(sp, "rb") as _sf:
                                 _sd = _sf.read(65536)
                             _idx = _sd.find(b"MTLB")
-                            xref_lines.append(f"shader_file: {os.path.relpath(sp, app_path)} size={os.path.getsize(sp)} MTLB@{_idx} hdr={_sd[_idx:_idx+16].hex() if _idx>=0 else 'none'}")
+                            xref_lines.append(f"shader_file: {os.path.relpath(sp, str(app))} size={os.path.getsize(sp)} MTLB@{_idx} hdr={_sd[_idx:_idx+16].hex() if _idx>=0 else 'none'}")
                     for i, w in enumerate(insns):
                         if (w & 0xfc000000) == 0x94000000:
                             imm26 = w & 0x03ffffff

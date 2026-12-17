@@ -49,6 +49,7 @@ DROP_PLUGINS = {"platforms/libqcocoa.dylib", "styles/libqmacstyle.dylib"}
 # macOS-only libraries -> iOS libraries whose exports stand in for them (the shim re-exports them).
 ALIASES = {
     "AppKit": ["UIKit"],
+    "AudioUnit": ["AudioToolbox"],
     "Cocoa": ["UIKit", "Foundation", "CoreData"],
     "Carbon": [],
     "ApplicationServices": ["CoreGraphics", "CoreText", "ImageIO"],
