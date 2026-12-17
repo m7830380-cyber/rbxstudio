@@ -251,6 +251,11 @@ def start_synth_auth_server(app_dir: Path, out: Path):
                         "preferred_username": "TestUser", "created_at": 1600000000,
                         "profile": "https://www.roblox.com/users/12345678/profile",
                         "picture": "https://tr.rbxcdn.com/03dc2a9abe7b1aacaaf93ea46d5c0646/150/150/AvatarHeadshot/Png",
+                        "age_bracket": "Age13OrOver", "preferred_age_bracket": "Age13OrOver",
+                        "ageBracket": "Age13OrOver", "preferredAgeBracket": "Age13OrOver",
+                        "roles": [], "preferred_roles": [], "preferredRoles": [],
+                        "is_internal_user": False, "internal_user": False,
+                        "isInternalUser": False, "internalUser": False,
                     }).encode()
                 elif sni == "users.roblox.com" and path.startswith("/v1/users/authenticated"):
                     mock_body = json.dumps({"id": 12345678, "name": "TestUser", "displayName": "TestUser"}).encode()
@@ -459,6 +464,7 @@ def main():
     cs_dir.mkdir(parents=True, exist_ok=True)
     (cs_dir / "ClientAppSettings.json").write_text(json.dumps({
         "FLogLoginController": "7",
+        "FLogUserContextController": "7",
         "FLogLoginPageExperiment": "7",
         "FLogLoginPageStateMachine": "7",
         "FLogPageWidgetsManager": "7",
