@@ -1137,12 +1137,12 @@ __attribute__((constructor)) static void rbxport_hook_display_link(void) {
 // ---- Seed synthetic RobloxStudioAuth cookies in NSHTTPCookieStorage (when RBXPORT_SYNTH_AUTH=1) ----
 static IMP g_orig_cookies_for_url;
 static IMP g_orig_cookies;
-static NSHTTPCookie *make_auth_cookie(NSString *key, NSString *val) {
+static NSHTTPCookie *make_auth_cookie(NSString *name, NSString *val) {
     return [NSHTTPCookie cookieWithProperties:@{
-        NSHTTPCookieOriginURL: [@"https://www.roblox.com/RobloxStudioAuth/" stringByAppendingString:key],
+        NSHTTPCookieOriginURL: @"https://www.roblox.com/RobloxStudioAuth",
         NSHTTPCookieDomain: @"www.roblox.com",
-        NSHTTPCookiePath: [@"/RobloxStudioAuth/" stringByAppendingString:key],
-        NSHTTPCookieName: key,
+        NSHTTPCookiePath: @"/RobloxStudioAuth",
+        NSHTTPCookieName: name,
         NSHTTPCookieValue: val,
         NSHTTPCookieSecure: @"TRUE",
         NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceNow:86400.0 * 365.0],
@@ -1156,8 +1156,14 @@ static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
     else if ([key isEqualToString:@"accessToken"]) val = @"dummy_access_token";
     else if ([key isEqualToString:@"Cookies"]) val = @"[{\"name\":\".ROBLOSECURITY\",\"value\":\"dummy\",\"domain\":\".roblox.com\",\"path\":\"/\"}]";
     if (!val) return nil;
-    NSHTTPCookie *c = make_auth_cookie(key, val);
-    return c ? @[c] : nil;
+    NSMutableArray<NSHTTPCookie *> *out = [NSMutableArray arrayWithCapacity:3];
+    for (NSString *n in @[key,
+                          [@"/RobloxStudioAuth/" stringByAppendingString:key],
+                          [@"https://www.roblox.com/RobloxStudioAuth/" stringByAppendingString:key]]) {
+        NSHTTPCookie *c = make_auth_cookie(n, val);
+        if (c) [out addObject:c];
+    }
+    return out;
 }
 static NSArray<NSHTTPCookie *> *all_auth_cookies(void) {
     NSMutableArray<NSHTTPCookie *> *arr = [NSMutableArray arrayWithCapacity:5];
