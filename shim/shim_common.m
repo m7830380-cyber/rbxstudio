@@ -1200,6 +1200,60 @@ static NSArray<NSHTTPCookie *> *shim_cookies(id self, SEL _cmd) {
     dispatch_once(&once, ^{ shim_log("NSHTTPCookieStorage -cookies called (count=%lu)", (unsigned long)orig.count); });
     return orig;
 }
+static NSString *synth_auth_json_for_url(NSURL *url) {
+    NSString *abs = url.absoluteString ?: @"";
+    if ([abs hasPrefix:@"https://apis.roblox.com/oauth/v1/userinfo"]) {
+        return @"{\"sub\":\"12345678\",\"name\":\"TestUser\",\"nickname\":\"TestUser\",\"preferred_username\":\"TestUser\",\"created_at\":1600000000,\"profile\":\"https://www.roblox.com/users/12345678/profile\"}";
+    }
+    if ([abs hasPrefix:@"https://users.roblox.com/v1/users/authenticated"]) {
+        return @"{\"id\":12345678,\"name\":\"TestUser\",\"displayName\":\"TestUser\"}";
+    }
+    if ([abs hasPrefix:@"https://apis.roblox.com/oauth/v1/token"]) {
+        return @"{\"access_token\":\"dummy_access_token\",\"refresh_token\":\"dummy_refresh_token\",\"token_type\":\"Bearer\",\"expires_in\":86400}";
+    }
+    return nil;
+}
+@interface RbxSynthAuthURLProtocol : NSURLProtocol
+@end
+@implementation RbxSynthAuthURLProtocol
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    return synth_auth_json_for_url(request.URL) != nil;
+}
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+- (void)startLoading {
+    NSString *json = synth_auth_json_for_url(self.request.URL) ?: @"{}";
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *hdrs = @{@"Content-Type": @"application/json",
+                           @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)data.length]};
+    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+                                                          statusCode:200
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:hdrs];
+    shim_log("synth HTTP 200 for %s", self.request.URL.absoluteString.UTF8String);
+    [self.client URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocol:self didLoadData:data];
+    [self.client URLProtocolDidFinishLoading:self];
+}
+- (void)stopLoading {}
+@end
+static IMP g_orig_protocol_classes;
+static IMP g_orig_nscf_protocol_classes;
+static NSArray<Class> *wrap_protocol_classes(id self, SEL _cmd, IMP orig) {
+    NSArray<Class> *arr = orig ? ((NSArray<Class> *(*)(id, SEL))orig)(self, _cmd) : nil;
+    Class p = [RbxSynthAuthURLProtocol class];
+    if ([arr containsObject:p]) return arr;
+    NSMutableArray<Class> *m = [NSMutableArray arrayWithObject:p];
+    if (arr) [m addObjectsFromArray:arr];
+    return m;
+}
+static NSArray<Class> *shim_protocol_classes(id self, SEL _cmd) {
+    return wrap_protocol_classes(self, _cmd, g_orig_protocol_classes);
+}
+static NSArray<Class> *shim_nscf_protocol_classes(id self, SEL _cmd) {
+    return wrap_protocol_classes(self, _cmd, g_orig_nscf_protocol_classes);
+}
 __attribute__((constructor)) static void rbxport_hook_cookies(void) {
     const char *synth = getenv("RBXPORT_SYNTH_AUTH");
     if (!synth || *synth != '1') return;
@@ -1211,6 +1265,17 @@ __attribute__((constructor)) static void rbxport_hook_cookies(void) {
     if (m) g_orig_cookies_for_url = method_setImplementation(m, (IMP)shim_cookies_for_url);
     Method m2 = class_getInstanceMethod(cls, @selector(cookies));
     if (m2) g_orig_cookies = method_setImplementation(m2, (IMP)shim_cookies);
+    [NSURLProtocol registerClass:[RbxSynthAuthURLProtocol class]];
+    Method mp = class_getInstanceMethod([NSURLSessionConfiguration class], @selector(protocolClasses));
+    if (mp) g_orig_protocol_classes = method_setImplementation(mp, (IMP)shim_protocol_classes);
+    Class nscf = NSClassFromString(@"__NSCFURLSessionConfiguration");
+    if (nscf && nscf != [NSURLSessionConfiguration class]) {
+        Method mp2 = class_getInstanceMethod(nscf, @selector(protocolClasses));
+        if (mp2 && (!mp || method_getImplementation(mp2) != (IMP)shim_protocol_classes)) {
+            g_orig_nscf_protocol_classes = method_setImplementation(mp2, (IMP)shim_nscf_protocol_classes);
+        }
+    }
+    shim_log("registered RbxSynthAuthURLProtocol");
 }
 
 // ---- Keychain fallback when kSecAttrAccessGroup / entitlements are missing (-34018) ----
