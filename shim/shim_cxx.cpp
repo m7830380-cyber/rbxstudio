@@ -10,6 +10,7 @@
 #include <typeinfo>
 
 extern "C" void shim_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern "C" void rbxport_on_throw(const char *type, const char *what);
 extern "C" __attribute__((noreturn)) void __cxa_throw(void *obj, std::type_info *tinfo, void (*dest)(void *));
 
 namespace {
@@ -65,6 +66,7 @@ extern "C" __attribute__((noreturn)) void shim_cxa_throw(void *obj, std::type_in
         char f[4][160] = {};
         for (int i = 1; i < c && i < 5; i++) frame(f[i - 1], sizeof f[0], bt[i]);
         shim_log("throw %s: %s | %s < %s < %s < %s", tinfo ? tinfo->name() : "?", what ? what : "", f[0], f[1], f[2], f[3]);
+        rbxport_on_throw(tinfo ? tinfo->name() : "?", what ? what : "");
     }
     __cxa_throw(obj, tinfo, dest);
 }

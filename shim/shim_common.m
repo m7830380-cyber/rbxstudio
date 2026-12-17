@@ -15,21 +15,32 @@
 #include <sys/utsname.h>
 
 static int g_logfd = -1;
-static char g_diag_lines[24][256];
-static _Atomic int g_diag_count;
+static char g_diag_head[8][256];
+static _Atomic int g_diag_head_count;
+static char g_diag_tail[16][256];
+static _Atomic int g_diag_tail_count;
+
+static void diag_store(char dst[256], const char *buf, int n) {
+    int len = n < 255 ? n : 255;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    memcpy(dst, buf, (size_t)len);
+    dst[len] = '\0';
+}
 
 static void diag_capture(const char *buf, int n) {
     if (!buf || n <= 0) return;
     if (!strstr(buf, "device ") && !strstr(buf, "supportsFamily") && !strstr(buf, "supportsFeatureSet") &&
         !strstr(buf, "newLibraryWith") && !strstr(buf, "metallib") && !strstr(buf, "render pipeline") &&
-        !strstr(buf, "throw ") && !strstr(buf, "NSAlert") && !strstr(buf, "MTL") && !strstr(buf, "setLayer:"))
+        !strstr(buf, "throw ") && !strstr(buf, "NSAlert") && !strstr(buf, "MTL") && !strstr(buf, "setLayer:") &&
+        !strstr(buf, "CAMetalLayer"))
         return;
-    int idx = atomic_fetch_add(&g_diag_count, 1);
-    if (idx < 0 || idx >= 24) return;
-    int len = n < 255 ? n : 255;
-    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
-    memcpy(g_diag_lines[idx], buf, (size_t)len);
-    g_diag_lines[idx][len] = '\0';
+    int h = atomic_load(&g_diag_head_count);
+    if (h < 8) {
+        int idx = atomic_fetch_add(&g_diag_head_count, 1);
+        if (idx >= 0 && idx < 8) { diag_store(g_diag_head[idx], buf, n); return; }
+    }
+    int t = atomic_fetch_add(&g_diag_tail_count, 1);
+    if (t >= 0) diag_store(g_diag_tail[t & 15], buf, n);
 }
 
 void shim_log(const char *fmt, ...) {
@@ -944,6 +955,11 @@ static id try_newlib_mode(id self, SEL _cmd, const void *p, size_t n, dispatch_d
             rt = retarget_triples_ex(b, n, false, "16", true);
         } else if (mode == 4) {
             b[11] = 0x82; b[12] = 12; b[13] = 0; b[14] = 0; b[15] = 0;
+        } else if (mode == 6) {
+            b[8] = 6; b[11] = 0x82; b[12] = 12; b[13] = 0; b[14] = 0; b[15] = 0;
+            rt = retarget_triples_ex(b, n, false, "12", true);
+        } else if (mode == 7) {
+            b[11] = 0x00; b[12] = 0; b[13] = 0; b[14] = 0; b[15] = 0;
         }
         int rh = rehash_functions(b, n, NULL);
         static int lh;
@@ -968,7 +984,7 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
             r = try_newlib_mode(self, _cmd, p, n, data, g_metal_sim ? 0 : g_mtlb_mode, err);
         } else {
             NSError *last_err = nil;
-            for (int m = 0; m <= 5; m++) {
+            for (int m = 0; m <= 7; m++) {
                 NSError *me = nil;
                 r = try_newlib_mode(self, _cmd, p, n, data, m, &me);
                 if (r) {
@@ -1040,58 +1056,114 @@ static void shim_cb_addcompleted(id self, SEL _cmd, void (^handler)(id)) {
 // generation as M-series Macs (BC formats are handled separately), so answer yes for those.
 static IMP g_supfam, g_supfs;
 static BOOL shim_supfam(id self, SEL _cmd, NSInteger fam) {
-    BOOL r = ((BOOL (*)(id, SEL, NSInteger))g_supfam)(self, _cmd, fam);
+    BOOL r = g_supfam ? ((BOOL (*)(id, SEL, NSInteger))g_supfam)(self, _cmd, fam) : NO;
     BOOL mac = fam == 2001 || fam == 2002 || fam == 4001 || fam == 4002;
     static int n;
     if (n++ < 24) shim_log("supportsFamily:%ld -> %d%s", (long)fam, r, (!r && mac) ? " (spoofed yes)" : "");
     return r || mac;
 }
 static BOOL shim_supfs(id self, SEL _cmd, NSUInteger fs) {
-    BOOL r = ((BOOL (*)(id, SEL, NSUInteger))g_supfs)(self, _cmd, fs);
+    BOOL r = g_supfs ? ((BOOL (*)(id, SEL, NSUInteger))g_supfs)(self, _cmd, fs) : NO;
     BOOL mac = fs >= 10000 && fs <= 10005;
     static int n;
     if (n++ < 24) shim_log("supportsFeatureSet:%lu -> %d%s", (unsigned long)fs, r, (!r && mac) ? " (spoofed yes)" : "");
     return r || mac;
 }
+static id g_diag_win;
+static _Atomic int g_diag_shown;
+static void show_device_diag_now(const char *trigger) {
+    if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
+    if (g_commits > 0) return;
+    if (atomic_exchange(&g_diag_shown, 1) != 0) return;
+    NSString *trig = trigger ? [NSString stringWithUTF8String:trigger] : @"timeout";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_commits > 0) { atomic_store(&g_diag_shown, 0); return; }
+        NSMutableString *msg = [NSMutableString stringWithFormat:@"[%@] commits=%ld\n", trig, (long)g_commits];
+        int hc = atomic_load(&g_diag_head_count);
+        if (hc > 8) hc = 8;
+        for (int i = 0; i < hc; i++) [msg appendFormat:@"%s\n", g_diag_head[i]];
+        int tc = atomic_load(&g_diag_tail_count);
+        int start = tc > 16 ? tc - 16 : 0;
+        if (start > 0) [msg appendFormat:@"... (%d omitted) ...\n", start];
+        for (int i = start; i < tc; i++) [msg appendFormat:@"%s\n", g_diag_tail[i & 15]];
+        if (hc == 0 && tc == 0) [msg appendString:@"(no Metal/throw logs captured)"];
+
+        Class appCls = NSClassFromString(@"UIApplication");
+        Class winCls = NSClassFromString(@"UIWindow");
+        Class vcCls = NSClassFromString(@"UIViewController");
+        Class acCls = NSClassFromString(@"UIAlertController");
+        Class aaCls = NSClassFromString(@"UIAlertAction");
+        Class scrCls = NSClassFromString(@"UIScreen");
+        if (!appCls || !winCls || !vcCls || !acCls || !aaCls || !scrCls) {
+            atomic_store(&g_diag_shown, 0);
+            return;
+        }
+        id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+        id scene = nil;
+        if (app && [app respondsToSelector:sel_registerName("connectedScenes")]) {
+            NSSet *scenes = ((NSSet *(*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes"));
+            Class wsCls = NSClassFromString(@"UIWindowScene");
+            for (id s in scenes) {
+                if (wsCls && [s isKindOfClass:wsCls]) { scene = s; break; }
+            }
+        }
+        id win = nil;
+        if (scene) {
+            win = ((id (*)(id, SEL, id))objc_msgSend)([winCls alloc], sel_registerName("initWithWindowScene:"), scene);
+        } else {
+            id scr = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
+            CGRect b = scr ? ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds")) : (CGRect){{0, 0}, {390, 844}};
+            win = ((id (*)(id, SEL, CGRect))objc_msgSend)([winCls alloc], sel_registerName("initWithFrame:"), b);
+        }
+        if (!win) { atomic_store(&g_diag_shown, 0); return; }
+        id vc = [[vcCls alloc] init];
+        ((void (*)(id, SEL, double))objc_msgSend)(win, sel_registerName("setWindowLevel:"), 1000000.0);
+        ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setRootViewController:"), vc);
+        ((void (*)(id, SEL))objc_msgSend)(win, sel_registerName("makeKeyAndVisible"));
+        g_diag_win = win;
+
+        id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
+            acCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"),
+            @"RbxPort Metal Diag", msg, 1);
+        id copyAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+            aaCls, sel_registerName("actionWithTitle:style:handler:"),
+            @"Copy", 0, ^(id a) {
+                Class pbCls = NSClassFromString(@"UIPasteboard");
+                id pb = pbCls ? ((id (*)(Class, SEL))objc_msgSend)(pbCls, sel_registerName("generalPasteboard")) : nil;
+                if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), msg);
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(g_diag_win, sel_registerName("setHidden:"), YES);
+                g_diag_win = nil;
+            });
+        id okAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+            aaCls, sel_registerName("actionWithTitle:style:handler:"),
+            @"Close", 1, ^(id a) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(g_diag_win, sel_registerName("setHidden:"), YES);
+                g_diag_win = nil;
+            });
+        ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), copyAct);
+        ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), okAct);
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+            vc, sel_registerName("presentViewController:animated:completion:"), ac, YES, nil);
+    });
+}
+void rbxport_on_throw(const char *type, const char *what) {
+    (void)type;
+    if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH") || g_commits > 0 || !what) return;
+    if (strstr(what, "Metal") || strstr(what, "metal") || strstr(what, "View is not") ||
+        strstr(what, "shader") || strstr(what, "Shader") || strstr(what, "OpenGL") ||
+        strstr(what, "graphics") || strstr(what, "Graphics") || strstr(what, "framebuffer") ||
+        strstr(what, "Render")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            show_device_diag_now("gfx-throw");
+        });
+    }
+}
 static void schedule_device_diag(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (g_commits > 0) return;
-            NSMutableString *msg = [NSMutableString string];
-            int n = atomic_load(&g_diag_count);
-            if (n > 24) n = 24;
-            for (int i = 0; i < n; i++) [msg appendFormat:@"%s\n", g_diag_lines[i]];
-            if (msg.length == 0) [msg appendString:@"(no Metal/throw logs captured)"];
-            Class appCls = NSClassFromString(@"UIApplication");
-            id app = appCls ? ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication")) : nil;
-            id win = app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("keyWindow")) : nil;
-            id vc = win ? ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("rootViewController")) : nil;
-            while (vc) {
-                id pres = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("presentedViewController"));
-                if (!pres) break;
-                vc = pres;
-            }
-            Class acCls = NSClassFromString(@"UIAlertController");
-            Class aaCls = NSClassFromString(@"UIAlertAction");
-            if (!vc || !acCls || !aaCls) return;
-            id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
-                acCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"),
-                @"RbxPort Metal Diag (0 frames)", msg, 1);
-            id copyAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
-                aaCls, sel_registerName("actionWithTitle:style:handler:"),
-                @"Copy", 0, ^(id a) {
-                    Class pbCls = NSClassFromString(@"UIPasteboard");
-                    id pb = pbCls ? ((id (*)(Class, SEL))objc_msgSend)(pbCls, sel_registerName("generalPasteboard")) : nil;
-                    if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), msg);
-                });
-            id okAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
-                aaCls, sel_registerName("actionWithTitle:style:handler:"), @"Close", 1, nil);
-            ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), copyAct);
-            ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), okAct);
-            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                vc, sel_registerName("presentViewController:animated:completion:"), ac, YES, nil);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            show_device_diag_now("6s-0frames");
         });
     });
 }
@@ -1116,6 +1188,11 @@ static void patch_device(id dev) {
         add_noop(cls, "isHeadless", (IMP)shim_no_bool, "B@:");
         add_noop(cls, "isDepth24Stencil8PixelFormatSupported", (IMP)shim_no_bool, "B@:");
         add_noop(cls, "isBCTextureCompressionSupported", (IMP)shim_no_bool, "B@:");
+        Class ml = NSClassFromString(@"CAMetalLayer");
+        if (ml) {
+            add_noop(ml, "displaySyncEnabled", (IMP)shim_no_bool, "B@:");
+            add_noop(ml, "setDisplaySyncEnabled:", (IMP)shim_noop_uint, "v@:B");
+        }
         schedule_device_diag();
         g_newrps = swizzle_dev(cls, "newRenderPipelineStateWithDescriptor:error:", (IMP)shim_newrps);
         g_newlibsrc = swizzle_dev(cls, "newLibraryWithSource:options:error:", (IMP)shim_newlibsrc);
