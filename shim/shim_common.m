@@ -6,13 +6,31 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 
 static int g_logfd = -1;
+static char g_diag_lines[24][256];
+static _Atomic int g_diag_count;
+
+static void diag_capture(const char *buf, int n) {
+    if (!buf || n <= 0) return;
+    if (!strstr(buf, "device ") && !strstr(buf, "supportsFamily") && !strstr(buf, "supportsFeatureSet") &&
+        !strstr(buf, "newLibraryWith") && !strstr(buf, "metallib") && !strstr(buf, "render pipeline") &&
+        !strstr(buf, "throw ") && !strstr(buf, "NSAlert") && !strstr(buf, "MTL") && !strstr(buf, "setLayer:"))
+        return;
+    int idx = atomic_fetch_add(&g_diag_count, 1);
+    if (idx < 0 || idx >= 24) return;
+    int len = n < 255 ? n : 255;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    memcpy(g_diag_lines[idx], buf, (size_t)len);
+    g_diag_lines[idx][len] = '\0';
+}
 
 void shim_log(const char *fmt, ...) {
     char buf[2048];
@@ -22,6 +40,7 @@ void shim_log(const char *fmt, ...) {
     if (n < 0) return;
     if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
     buf[n++] = '\n';
+    diag_capture(buf, n);
     if (g_logfd >= 0) write(g_logfd, buf, n);
     if (g_logfd != STDERR_FILENO) write(STDERR_FILENO, buf, n);
 }
@@ -111,10 +130,28 @@ static void load_env_file(const char *path) {
     fclose(f);
 }
 
-__attribute__((constructor)) static void rbxport_boot(void) {
+static int open_port_log(void) {
     const char *logpath = getenv("RBXPORT_LOG");
-    if (!logpath) logpath = "/var/mobile/Documents/RobloxStudioPort.log";
-    g_logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (logpath && *logpath) {
+        int fd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) return fd;
+    }
+    int fd = open("/var/mobile/Documents/RobloxStudioPort.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) return fd;
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char dir[1024], alt[1024];
+        snprintf(dir, sizeof dir, "%s/Documents", home);
+        mkdir(dir, 0755);
+        snprintf(alt, sizeof alt, "%s/Documents/RobloxStudioPort.log", home);
+        fd = open(alt, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) return fd;
+    }
+    return open("/tmp/RobloxStudioPort.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+}
+
+__attribute__((constructor)) static void rbxport_boot(void) {
+    g_logfd = open_port_log();
 
     // Launched from SpringBoard there is no terminal: send stdout/stderr (Qt's log) to the file too.
     if (g_logfd >= 0 && !isatty(STDERR_FILENO)) {
@@ -757,6 +794,7 @@ static void shim_noop_1(id self, SEL _cmd, NSRange r) {}
 static void shim_noop_obj(id self, SEL _cmd, id o) {}
 static void shim_noop_tex(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level) {}
 static void shim_noop_uint(id self, SEL _cmd, NSUInteger v) {}
+static BOOL shim_no_bool(id self, SEL _cmd) { return NO; }
 static void add_noop(Class c, const char *sel, IMP imp, const char *types) {
     if (c && !class_getInstanceMethod(c, sel_registerName(sel))) class_addMethod(c, sel_registerName(sel), imp, types);
 }
@@ -791,7 +829,7 @@ static int bc_char(const uint8_t *b, size_t bit) { // one vbr6-encoded char (>= 
     if (!(lo & 32) || (hi & 32)) return -1;
     return (int)((lo & 31) | (hi << 5));
 }
-static int retarget_triples(uint8_t *m, size_t n, bool sim) {
+static int retarget_triples_ex(uint8_t *m, size_t n, bool sim, const char *ver_major, bool three_part) {
     static const char pfx[] = "air64-apple-macosx";
     const size_t pl = sizeof(pfx) - 1;
     int done = 0;
@@ -810,8 +848,18 @@ static int retarget_triples(uint8_t *m, size_t n, bool sim) {
             int fill = (int)len - 15 - (int)strlen(suf);
             if (fill < 0) break;
             char ver[32] = "";
-            if (fill >= 2) { strcpy(ver, "12"); for (int f = 2; f < fill; f++) strcat(ver, f == 2 ? "." : "0"); }
-            else if (fill == 1) strcpy(ver, "9");
+            if (fill >= 2) {
+                const char *vm = (ver_major && strlen(ver_major) == 2) ? ver_major : "12";
+                if (three_part && fill >= 6) {
+                    snprintf(ver, sizeof ver, "%s.0.", vm);
+                    for (int f = 5; f < fill; f++) strcat(ver, "0");
+                } else {
+                    strcpy(ver, vm);
+                    for (int f = 2; f < fill; f++) strcat(ver, f == 2 ? "." : "0");
+                }
+            } else if (fill == 1) {
+                strcpy(ver, "9");
+            }
             snprintf(ios, sizeof ios, "air64-apple-ios%s%s", ver, suf);
             if (strlen(ios) != len) break;
             for (unsigned c = 0; c < len; c++) {
@@ -819,7 +867,7 @@ static int retarget_triples(uint8_t *m, size_t n, bool sim) {
                 bc_put((uint8_t *)bc, bit + c * 12 + 6, 6, (unsigned)ios[c] >> 5);
             }
             static int logged;
-            if (logged++ < 2) shim_log("metallib: AIR triple -> %s", ios);
+            if (logged++ < 4) shim_log("metallib: AIR triple -> %s", ios);
             done++;
             break;
         }
@@ -865,10 +913,49 @@ static int rehash_functions(uint8_t *m, size_t n, int *stale_before) {
     (void)stale_before;
     return fixed;
 }
+static int g_mtlb_mode = -1;
+static id try_newlib_mode(id self, SEL _cmd, const void *p, size_t n, dispatch_data_t orig_data, int mode, NSError **err) {
+    if (mode == 5) {
+        return ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, orig_data, err);
+    }
+    void *copy = malloc(n);
+    memcpy(copy, p, n);
+    uint8_t *b = (uint8_t *)copy;
+    b[5] &= 0x7f;
+    if (g_metal_sim) {
+        b[11] = 0x87;
+        int rt = retarget_triples_ex(b, n, true, "12", false);
+        int rh = rehash_functions(b, n, NULL);
+        static int lh;
+        if (lh++ < 6) shim_log("metallib %zu bytes: %d triples retargeted, %d hashes updated", n, rt, rh);
+    } else {
+        int rt = 0;
+        if (mode == 0) {
+            b[11] = 0x82; b[12] = 12; b[13] = 0; b[14] = 0; b[15] = 0;
+            rt = retarget_triples_ex(b, n, false, "12", true);
+        } else if (mode == 1) {
+            b[11] = 0x82;
+            rt = retarget_triples_ex(b, n, false, "12", false);
+        } else if (mode == 2) {
+            b[11] = 0x00; b[12] = 0; b[13] = 0; b[14] = 0; b[15] = 0;
+            rt = retarget_triples_ex(b, n, false, "12", true);
+        } else if (mode == 3) {
+            b[11] = 0x82; b[12] = 16; b[13] = 0; b[14] = 0; b[15] = 0;
+            rt = retarget_triples_ex(b, n, false, "16", true);
+        } else if (mode == 4) {
+            b[11] = 0x82; b[12] = 12; b[13] = 0; b[14] = 0; b[15] = 0;
+        }
+        int rh = rehash_functions(b, n, NULL);
+        static int lh;
+        if (lh++ < 8) shim_log("metallib mode %d (%zu bytes): %d triples, %d hashes", mode, n, rt, rh);
+    }
+    dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+    return ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
+}
 static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     const void *p = NULL; size_t n = 0;
     dispatch_data_t map = dispatch_data_create_map(data, &p, &n);
-    id r;
+    id r = nil;
     bool mtlb = n > 16 && memcmp(p, "MTLB", 4) == 0;
     if (mtlb && !(((const uint8_t *)p)[5] & 0x80)) {
         static int nl;
@@ -877,22 +964,24 @@ static id shim_newlib(id self, SEL _cmd, dispatch_data_t data, NSError **err) {
     }
     uint8_t want_os = g_metal_sim ? 0x87 : 0x82;
     if (mtlb && n > 16 && ((((const uint8_t *)p)[5] & 0x80) || ((const uint8_t *)p)[11] != want_os)) {
-        void *copy = malloc(n);
-        memcpy(copy, p, n);
-        ((uint8_t *)copy)[5] &= 0x7f;
-        // Header byte 11 is the target OS (0 = unspecified in Studio's pack). Simulator Metal
-        // requires 0x87 (iOS Simulator) and device Metal requires 0x82 (iOS).
-        ((uint8_t *)copy)[11] = want_os;
-        uint8_t *orig = malloc(n);
-        memcpy(orig, copy, n);
-        int pre = rehash_functions(orig, n, NULL); // >0 here would mean we misread the format
-        free(orig);
-        int rt = retarget_triples(copy, n, g_metal_sim);
-        int rh = rehash_functions(copy, n, NULL);
-        static int lh;
-        if (lh++ < 6) shim_log("metallib %zu bytes: %d triples retargeted, %d hashes updated (stale before patch: %d)", n, rt, rh, pre);
-        dispatch_data_t patched = dispatch_data_create(copy, n, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
-        r = ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, patched, err);
+        if (g_metal_sim || g_mtlb_mode >= 0) {
+            r = try_newlib_mode(self, _cmd, p, n, data, g_metal_sim ? 0 : g_mtlb_mode, err);
+        } else {
+            NSError *last_err = nil;
+            for (int m = 0; m <= 5; m++) {
+                NSError *me = nil;
+                r = try_newlib_mode(self, _cmd, p, n, data, m, &me);
+                if (r) {
+                    g_mtlb_mode = m;
+                    shim_log("newLibraryWithData: device metallib mode %d succeeded (%zu bytes)", m, n);
+                    break;
+                }
+                last_err = me;
+                shim_log("newLibraryWithData: device metallib mode %d FAILED: %s", m,
+                         me ? me.localizedDescription.UTF8String : "(no error)");
+            }
+            if (!r && err) *err = last_err;
+        }
         static int logged;
         if (logged++ < 3)
             shim_log("newLibraryWithData: macOS metallib (%zu bytes) retargeted -> %s%s", n, r ? "ok" : "FAILED ",
@@ -964,6 +1053,49 @@ static BOOL shim_supfs(id self, SEL _cmd, NSUInteger fs) {
     if (n++ < 24) shim_log("supportsFeatureSet:%lu -> %d%s", (unsigned long)fs, r, (!r && mac) ? " (spoofed yes)" : "");
     return r || mac;
 }
+static void schedule_device_diag(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (g_commits > 0) return;
+            NSMutableString *msg = [NSMutableString string];
+            int n = atomic_load(&g_diag_count);
+            if (n > 24) n = 24;
+            for (int i = 0; i < n; i++) [msg appendFormat:@"%s\n", g_diag_lines[i]];
+            if (msg.length == 0) [msg appendString:@"(no Metal/throw logs captured)"];
+            Class appCls = NSClassFromString(@"UIApplication");
+            id app = appCls ? ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication")) : nil;
+            id win = app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("keyWindow")) : nil;
+            id vc = win ? ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("rootViewController")) : nil;
+            while (vc) {
+                id pres = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("presentedViewController"));
+                if (!pres) break;
+                vc = pres;
+            }
+            Class acCls = NSClassFromString(@"UIAlertController");
+            Class aaCls = NSClassFromString(@"UIAlertAction");
+            if (!vc || !acCls || !aaCls) return;
+            id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
+                acCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"),
+                @"RbxPort Metal Diag (0 frames)", msg, 1);
+            id copyAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+                aaCls, sel_registerName("actionWithTitle:style:handler:"),
+                @"Copy", 0, ^(id a) {
+                    Class pbCls = NSClassFromString(@"UIPasteboard");
+                    id pb = pbCls ? ((id (*)(Class, SEL))objc_msgSend)(pbCls, sel_registerName("generalPasteboard")) : nil;
+                    if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), msg);
+                });
+            id okAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+                aaCls, sel_registerName("actionWithTitle:style:handler:"), @"Close", 1, nil);
+            ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), copyAct);
+            ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), okAct);
+            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+                vc, sel_registerName("presentViewController:animated:completion:"), ac, YES, nil);
+        });
+    });
+}
+
 static void patch_device(id dev) {
     if (!dev) return;
     @synchronized ([NSObject class]) {
@@ -979,6 +1111,12 @@ static void patch_device(id dev) {
             }
         }
         if (g_newtex_orig) return;
+        add_noop(cls, "isLowPower", (IMP)shim_no_bool, "B@:");
+        add_noop(cls, "isRemovable", (IMP)shim_no_bool, "B@:");
+        add_noop(cls, "isHeadless", (IMP)shim_no_bool, "B@:");
+        add_noop(cls, "isDepth24Stencil8PixelFormatSupported", (IMP)shim_no_bool, "B@:");
+        add_noop(cls, "isBCTextureCompressionSupported", (IMP)shim_no_bool, "B@:");
+        schedule_device_diag();
         g_newrps = swizzle_dev(cls, "newRenderPipelineStateWithDescriptor:error:", (IMP)shim_newrps);
         g_newlibsrc = swizzle_dev(cls, "newLibraryWithSource:options:error:", (IMP)shim_newlibsrc);
         SEL bcq = sel_registerName("supportsBCTextureCompression");
@@ -1096,6 +1234,12 @@ NSArray *shim_MTLCopyAllDevices(void) {
     }
     id d = MTLCreateSystemDefaultDevice();
     return d ? @[ d ] : @[];
+}
+// Proactively patch the system MTLDevice class at launch so AGX*Device is swizzled even if a
+// caller reaches Metal.framework directly without going through ShimMetal.
+__attribute__((constructor)) static void rbxport_patch_metal_early(void) {
+    id d = MTLCreateSystemDefaultDevice();
+    (void)d;
 }
 
 // ---- Carbon Text Input Sources (keyboard layout) ----

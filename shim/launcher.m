@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -40,6 +41,9 @@ static void say(const char *fmt, ...) {
         char alt[1024];
         const char *home = getenv("HOME");
         if (home) {
+            char dir[1024];
+            snprintf(dir, sizeof dir, "%s/Documents", home);
+            mkdir(dir, 0755);
             snprintf(alt, sizeof alt, "%s/Documents/RobloxStudioPort.log", home);
             fd = open(alt, O_WRONLY | O_CREAT | O_APPEND, 0644);
         }
