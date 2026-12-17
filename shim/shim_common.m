@@ -615,7 +615,8 @@ static void wk_set_undefined(id self, SEL _cmd, id value, NSString *key) {
 }
 static id wk_get_undefined(id self, SEL _cmd, NSString *key) { return nil; }
 static void hook_appkit_views(void) {
-    static bool views_done, wk_done;
+    static bool views_done;
+    static unsigned wk_mask;
     Class v = objc_getClass("UIView");
     if (v && !views_done) {
         views_done = true;
@@ -625,9 +626,12 @@ static void hook_appkit_views(void) {
         class_addMethod(v, sel_registerName("backingScaleFactor"), (IMP)view_backing_scale, "d@:");
         class_addMethod(v, sel_registerName("addSubview:positioned:relativeTo:"), (IMP)view_add_subview_positioned, "v@:@q@");
     }
-    Class wk = objc_getClass("WKPreferences");
-    if (wk && !wk_done) {
-        wk_done = true;
+    static const char *const wk_classes[] = { "WKPreferences", "WKWebView", "WKWebViewConfiguration" };
+    for (int i = 0; i < 3; i++) {
+        if (wk_mask & (1u << i)) continue;
+        Class wk = objc_getClass(wk_classes[i]);
+        if (!wk) continue;
+        wk_mask |= (1u << i);
         class_replaceMethod(wk, sel_registerName("setValue:forUndefinedKey:"), (IMP)wk_set_undefined, "v@:@@");
         class_replaceMethod(wk, sel_registerName("valueForUndefinedKey:"), (IMP)wk_get_undefined, "@@:@");
     }
