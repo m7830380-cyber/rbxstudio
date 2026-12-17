@@ -645,7 +645,6 @@ __attribute__((constructor)) static void rbxport_hook_appkit_views(void) {
 // Studio probes for BC support by creating a BC1 texture and checking for nil (macOS Metal returns
 // nil); iOS Metal asserts instead. Return nil for BC formats when the device lacks BC support, so
 // Studio takes its non-BC texture path.
-extern id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
 static IMP g_newtex_orig;
 static bool is_bc_format(NSUInteger f) { return (f >= 130 && f <= 143) || (f >= 150 && f <= 153); }
 // macOS-only MTLStorageModeManaged (1) asserts in iOS Metal. Remap: shared for CPU-visible
@@ -811,7 +810,7 @@ static int retarget_triples(uint8_t *m, size_t n, bool sim) {
             int fill = (int)len - 15 - (int)strlen(suf);
             if (fill < 0) break;
             char ver[32] = "";
-            if (fill >= 2) { strcpy(ver, "16"); for (int f = 2; f < fill; f++) strcat(ver, f == 2 ? "." : "0"); }
+            if (fill >= 2) { strcpy(ver, "12"); for (int f = 2; f < fill; f++) strcat(ver, f == 2 ? "." : "0"); }
             else if (fill == 1) strcpy(ver, "9");
             snprintf(ios, sizeof ios, "air64-apple-ios%s%s", ver, suf);
             if (strlen(ios) != len) break;
@@ -1072,12 +1071,17 @@ static void patch_device(id dev) {
         if (q) CFRelease(q);
     }
 }
-__attribute__((ns_returns_retained)) static id shim_MTLCreateSystemDefaultDevice(void) {
-    id d = MTLCreateSystemDefaultDevice();
+// Export MTLCreateSystemDefaultDevice directly from RbxShimCore (re-exported by ShimMetal before
+// Metal) instead of relying on __DATA,__interpose across dlopen() on real iOS devices.
+id MTLCreateSystemDefaultDevice(void) __attribute__((ns_returns_retained));
+id MTLCreateSystemDefaultDevice(void) {
+    void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_NOLOAD);
+    if (!metal) metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    id (*real)(void) __attribute__((ns_returns_retained)) = metal ? (id (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+    id d = (real && (void *)real != (void *)MTLCreateSystemDefaultDevice) ? real() : nil;
     patch_device(d);
     return d;
 }
-SHIM_INTERPOSE(shim_MTLCreateSystemDefaultDevice, MTLCreateSystemDefaultDevice);
 // MTLCopyAllDevices only exists from iOS 18; iOS 16 dyld refuses to load anything that binds it.
 // The port routes Studio's import here (it is missing from the iOS 16.2 runtime), so look the real
 // one up at run time and fall back to the single system device.
@@ -1090,7 +1094,7 @@ NSArray *shim_MTLCopyAllDevices(void) {
         for (id d in a) patch_device(d);
         return a;
     }
-    id d = shim_MTLCreateSystemDefaultDevice();
+    id d = MTLCreateSystemDefaultDevice();
     return d ? @[ d ] : @[];
 }
 
