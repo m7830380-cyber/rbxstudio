@@ -1,14 +1,19 @@
 // Native UIKit pre-launch settings screen shown before Studio's QApplication starts.
 // Lets the user pick UI scale (QT_SCALE_FACTOR), toggle mobile controls, and copy logs.
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
+extern void rbx_launcher_log(const char *fmt, ...);
+
 static NSString *const kPrefScale = @"RbxPortUIScale";
 static NSString *const kPrefMobileControls = @"RbxPortMobileControls";
 
-static volatile BOOL g_launcher_done = NO;
+static UIWindow *g_launcher_win = nil;
+static BOOL g_launcher_started = NO;
+static void (*g_orig_did_finish_launching)(id, SEL, NSNotification *) = NULL;
 
 static double clamp_scale(double v) {
     if (v < 0.40) return 0.40;
@@ -31,6 +36,7 @@ static void apply_launch_env(double scale, BOOL mobileControls) {
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISwitch *controlsSwitch;
 @property (nonatomic, strong) UIButton *logCopyBtn;
+@property (nonatomic, strong) UIButton *launchBtn;
 @property (nonatomic, assign) double currentScale;
 @property (nonatomic, copy) void (^onLaunch)(double scale, BOOL mobileControls);
 @end
@@ -53,13 +59,17 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     scroll.alwaysBounceVertical = YES;
     [self.view addSubview:scroll];
 
+    UIView *contentView = [[UIView alloc] init];
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:contentView];
+
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = [UIColor colorWithRed:0.11 green:0.12 blue:0.16 alpha:1.0];
     card.layer.cornerRadius = 18.0;
     card.layer.borderWidth = 1.0;
     card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
-    [scroll addSubview:card];
+    [contentView addSubview:card];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -192,29 +202,41 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     [stack addArrangedSubview:utilRow];
 
     // Launch CTA
-    UIButton *launchBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [launchBtn setTitle:@"Launch Roblox Studio" forState:UIControlStateNormal];
-    [launchBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    launchBtn.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
-    launchBtn.backgroundColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0];
-    launchBtn.layer.cornerRadius = 12.0;
-    [launchBtn.heightAnchor constraintEqualToConstant:48.0].active = YES;
-    [launchBtn addTarget:self action:@selector(launchTapped:) forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:launchBtn];
+    self.launchBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.launchBtn setTitle:@"Launch Roblox Studio" forState:UIControlStateNormal];
+    [self.launchBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.launchBtn.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
+    self.launchBtn.backgroundColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0];
+    self.launchBtn.layer.cornerRadius = 12.0;
+    [self.launchBtn.heightAnchor constraintEqualToConstant:48.0].active = YES;
+    [self.launchBtn addTarget:self action:@selector(launchTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:self.launchBtn];
 
     // Layout constraints
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    NSLayoutConstraint *cardWidth = [card.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-32.0];
+    NSLayoutConstraint *cardWidth = [card.widthAnchor constraintEqualToAnchor:contentView.widthAnchor constant:-32.0];
     cardWidth.priority = UILayoutPriorityDefaultHigh;
+    NSLayoutConstraint *contentMinH = [contentView.heightAnchor constraintGreaterThanOrEqualToAnchor:scroll.frameLayoutGuide.heightAnchor];
+    NSLayoutConstraint *centerY = [card.centerYAnchor constraintEqualToAnchor:contentView.centerYAnchor];
+    centerY.priority = UILayoutPriorityDefaultLow;
+
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
 
-        [card.centerXAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.centerXAnchor],
-        [card.topAnchor constraintGreaterThanOrEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16.0],
-        [card.bottomAnchor constraintLessThanOrEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-16.0],
+        [contentView.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [contentView.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [contentView.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [contentView.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+        contentMinH,
+
+        [card.centerXAnchor constraintEqualToAnchor:contentView.centerXAnchor],
+        centerY,
+        [card.topAnchor constraintGreaterThanOrEqualToAnchor:contentView.topAnchor constant:16.0],
+        [card.bottomAnchor constraintLessThanOrEqualToAnchor:contentView.bottomAnchor constant:-16.0],
         cardWidth,
         [card.widthAnchor constraintLessThanOrEqualToConstant:520.0],
 
@@ -223,10 +245,6 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
         [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
         [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
     ]];
-
-    NSLayoutConstraint *centerY = [card.centerYAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.centerYAnchor];
-    centerY.priority = UILayoutPriorityDefaultLow;
-    centerY.active = YES;
 
     [self updateScaleUI];
 }
@@ -303,6 +321,9 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
 
 - (void)launchTapped:(id)sender {
     (void)sender;
+    if (g_launcher_started) return;
+    self.launchBtn.enabled = NO;
+    [self.launchBtn setTitle:@"Launching Roblox Studio..." forState:UIControlStateNormal];
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setDouble:self.currentScale forKey:kPrefScale];
     [ud setBool:self.controlsSwitch.isOn forKey:kPrefMobileControls];
@@ -316,46 +337,94 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
 
 @end
 
-void rbx_run_launcher_ui(void) {
+// Intercept +[QIOSApplicationStateTracker applicationDidFinishLaunching:] so UIKit finishes
+// launching and enters UIApplicationMain's runloop cleanly while our native launcher UI is shown.
+// Blocking inside studio_main() before QApplication::exec() prevents UIApplicationDidFinishLaunching
+// from returning, leaving iOS stuck on a black launch screen.
+static void rbx_hook_did_finish_launching(id self, SEL _cmd, NSNotification *note) {
     const char *synth = getenv("RBXPORT_SYNTH_AUTH");
     const char *skip = getenv("RBXPORT_SKIP_LAUNCHER");
     const char *direct = getenv("RBXPORT_DIRECT");
-    if ((synth && *synth == '1') || (skip && *skip == '1') || (direct && *direct == '1')) {
+    const char *autoEnv = getenv("RBXPORT_LAUNCHER_AUTOLAUNCH_S");
+    BOOL hasAuto = (autoEnv && *autoEnv && atoi(autoEnv) > 0);
+
+    if ((skip && *skip == '1') || (direct && *direct == '1') || ((synth && *synth == '1') && !hasAuto)) {
+        rbx_launcher_log("launcher_ui: skipped (synth=%s skip=%s direct=%s)",
+                         synth ?: "-", skip ?: "-", direct ?: "-");
+        if (g_orig_did_finish_launching) g_orig_did_finish_launching(self, _cmd, note);
         return;
     }
 
-    @autoreleasepool {
-        g_launcher_done = NO;
-        UIApplication *app = UIApplication.sharedApplication;
-        UIWindowScene *scene = nil;
-        if (@available(iOS 13.0, *)) {
-            for (UIScene *s in app.connectedScenes) {
-                if ([s isKindOfClass:[UIWindowScene class]]) {
-                    scene = (UIWindowScene *)s;
-                    break;
-                }
+    g_launcher_started = NO;
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindowScene *scene = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in app.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                scene = (UIWindowScene *)s;
+                break;
             }
         }
-        UIWindow *win = scene ? [[UIWindow alloc] initWithWindowScene:scene]
-                              : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        win.windowLevel = UIWindowLevelAlert + 10.0;
-
-        RbxLauncherVC *vc = [[RbxLauncherVC alloc] init];
-        __weak UIWindow *weakWin = win;
-        vc.onLaunch = ^(double scale, BOOL mobileControls) {
-            apply_launch_env(scale, mobileControls);
-            UIWindow *w = weakWin;
-            w.hidden = YES;
-            w.rootViewController = nil;
-            g_launcher_done = YES;
-        };
-        win.rootViewController = vc;
-        [win makeKeyAndVisible];
-
-        while (!g_launcher_done) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
-        }
-        win.hidden = YES;
-        win.rootViewController = nil;
     }
+    UIWindow *win = scene ? [[UIWindow alloc] initWithWindowScene:scene]
+                          : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    if (CGRectIsEmpty(win.bounds)) {
+        win.frame = UIScreen.mainScreen.bounds;
+    }
+    win.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:1.0];
+    win.windowLevel = UIWindowLevelAlert + 10.0;
+
+    RbxLauncherVC *vc = [[RbxLauncherVC alloc] init];
+    id savedSelf = self;
+    NSNotification *savedNote = note;
+    vc.onLaunch = ^(double scale, BOOL mobileControls) {
+        if (g_launcher_started) return;
+        g_launcher_started = YES;
+        apply_launch_env(scale, mobileControls);
+        rbx_launcher_log("launcher_ui: launching Studio (scale=%.2f, mobile_controls=%d)",
+                         clamp_scale(scale), mobileControls ? 1 : 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_launcher_win) {
+                g_launcher_win.hidden = YES;
+                g_launcher_win.rootViewController = nil;
+                g_launcher_win = nil;
+            }
+            if (g_orig_did_finish_launching) {
+                g_orig_did_finish_launching(savedSelf, _cmd, savedNote);
+            }
+        });
+    };
+
+    win.rootViewController = vc;
+    [win makeKeyAndVisible];
+    g_launcher_win = win;
+    rbx_launcher_log("launcher_ui: presented window bounds=%.0fx%.0f scene=%p",
+                     win.bounds.size.width, win.bounds.size.height, scene);
+
+    if (hasAuto) {
+        int sec = atoi(autoEnv);
+        rbx_launcher_log("launcher_ui: auto-launch scheduled in %ds", sec);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!g_launcher_started) {
+                [vc launchTapped:nil];
+            }
+        });
+    }
+}
+
+void rbx_install_launcher_hook(void) {
+    Class cls = objc_getClass("QIOSApplicationStateTracker");
+    if (!cls) {
+        rbx_launcher_log("launcher_ui: QIOSApplicationStateTracker class not found");
+        return;
+    }
+    SEL sel = @selector(applicationDidFinishLaunching:);
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) {
+        rbx_launcher_log("launcher_ui: +[QIOSApplicationStateTracker applicationDidFinishLaunching:] not found");
+        return;
+    }
+    g_orig_did_finish_launching = (void (*)(id, SEL, NSNotification *))method_getImplementation(m);
+    method_setImplementation(m, (IMP)rbx_hook_did_finish_launching);
+    rbx_launcher_log("launcher_ui: hooked +[QIOSApplicationStateTracker applicationDidFinishLaunching:]");
 }

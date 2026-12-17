@@ -24,7 +24,7 @@ typedef int (*studio_entry_fn)(int, char **, char **, char **);
 static studio_entry_fn g_entry;
 static char **g_apple;
 
-static void say(const char *fmt, ...) {
+void rbx_launcher_log(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -51,6 +51,7 @@ static void say(const char *fmt, ...) {
     if (fd >= 0) { write(fd, buf, n); close(fd); }
     if (isatty(STDERR_FILENO)) write(STDERR_FILENO, buf, n);
 }
+#define say rbx_launcher_log
 
 static void *load(NSString *path) {
     void *h = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
@@ -108,11 +109,10 @@ static void install_crash_reporter(const struct mach_header *hdr) {
     say("launcher: no-op crash reporter at slot 0x%llx", slot);
 }
 
-extern void rbx_run_launcher_ui(void);
+extern void rbx_install_launcher_hook(void);
 static void *g_qios;
 
 static int studio_main(int argc, char **argv) {
-    rbx_run_launcher_ui();
     if (g_qios) {
         void (*install_ctrl)(void) = (void (*)(void))dlsym(g_qios, "rbx_install_mobile_controls_delayed");
         if (install_ctrl) install_ctrl();
@@ -171,6 +171,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
         return 70;
     }
     set_main(studio_main);
+    rbx_install_launcher_hook();
     say("launcher: starting UIApplicationMain");
     return run(argc, argv);
 }
