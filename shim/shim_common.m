@@ -210,30 +210,82 @@ static void fill_pw(struct passwd *pw, uid_t uid) {
 
 static struct passwd *shim_getpwuid(uid_t uid) {
     struct passwd *r = getpwuid(uid);
-    if (r) return r;
+    const char *home = getenv("HOME");
+    if (r) {
+        if (uid == getuid() && home && *home && r->pw_dir && strcmp(r->pw_dir, home) != 0) {
+            static struct passwd pw;
+            pw = *r;
+            pw.pw_dir = (char *)home;
+            SHIM_ONCE("getpwuid redirected pw_dir -> $HOME");
+            return &pw;
+        }
+        return r;
+    }
     static struct passwd pw; fill_pw(&pw, uid);
     SHIM_ONCE("getpwuid fallback");
     return &pw;
 }
 static struct passwd *shim_getpwnam(const char *name) {
     struct passwd *r = getpwnam(name);
-    if (r) return r;
+    const char *home = getenv("HOME");
+    if (r) {
+        if (r->pw_uid == getuid() && home && *home && r->pw_dir && strcmp(r->pw_dir, home) != 0) {
+            static struct passwd pw;
+            pw = *r;
+            pw.pw_dir = (char *)home;
+            SHIM_ONCE("getpwnam redirected pw_dir -> $HOME");
+            return &pw;
+        }
+        return r;
+    }
     static struct passwd pw; fill_pw(&pw, getuid());
     SHIM_ONCE("getpwnam fallback");
     return &pw;
 }
 static int shim_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t len, struct passwd **out) {
     int e = getpwuid_r(uid, pw, buf, len, out);
-    if (e == 0 && *out) return 0;
-    const char *home = getenv("HOME"); if (!home) home = "/var/mobile";
+    const char *home = getenv("HOME");
+    if (e == 0 && *out) {
+        if (uid == getuid() && home && *home && (*out)->pw_dir && strcmp((*out)->pw_dir, home) != 0) {
+            size_t hlen = strlen(home) + 1;
+            if (hlen > len) { *out = NULL; return ERANGE; }
+            fill_pw(pw, uid);
+            memcpy(buf, home, hlen);
+            pw->pw_dir = buf;
+            SHIM_ONCE("getpwuid_r redirected pw_dir -> $HOME");
+        }
+        return 0;
+    }
+    if (!home || !*home) home = "/var/mobile";
     if (strlen(home) + 1 > len) { *out = NULL; return ERANGE; }
     fill_pw(pw, uid); strcpy(buf, home); pw->pw_dir = buf; *out = pw;
     SHIM_ONCE("getpwuid_r fallback");
     return 0;
 }
+static int shim_getpwnam_r(const char *name, struct passwd *pw, char *buf, size_t len, struct passwd **out) {
+    int e = getpwnam_r(name, pw, buf, len, out);
+    const char *home = getenv("HOME");
+    if (e == 0 && *out) {
+        if ((*out)->pw_uid == getuid() && home && *home && (*out)->pw_dir && strcmp((*out)->pw_dir, home) != 0) {
+            size_t hlen = strlen(home) + 1;
+            if (hlen > len) { *out = NULL; return ERANGE; }
+            fill_pw(pw, (*out)->pw_uid);
+            memcpy(buf, home, hlen);
+            pw->pw_dir = buf;
+            SHIM_ONCE("getpwnam_r redirected pw_dir -> $HOME");
+        }
+        return 0;
+    }
+    if (!home || !*home) home = "/var/mobile";
+    if (strlen(home) + 1 > len) { *out = NULL; return ERANGE; }
+    fill_pw(pw, getuid()); strcpy(buf, home); pw->pw_dir = buf; *out = pw;
+    SHIM_ONCE("getpwnam_r fallback");
+    return 0;
+}
 SHIM_INTERPOSE(shim_getpwuid, getpwuid)
 SHIM_INTERPOSE(shim_getpwnam, getpwnam)
 SHIM_INTERPOSE(shim_getpwuid_r, getpwuid_r)
+SHIM_INTERPOSE(shim_getpwnam_r, getpwnam_r)
 
 // ---- NSAlert: macOS-only, so the generated stand-in drops its text. Log the text and who ran it,
 // and answer runModal with NSAlertFirstButtonReturn so Studio continues down its default path.
@@ -320,20 +372,25 @@ SHIM_INTERPOSE(shim_CFBundleCopyExecutableURL, CFBundleCopyExecutableURL)
 #include <stdarg.h>
 #include <dispatch/dispatch.h>
 #include <dirent.h>
-static char g_bad1[PATH_MAX], g_bad2[PATH_MAX], g_good[PATH_MAX];
+static char g_bad1[PATH_MAX], g_bad2[PATH_MAX], g_good[PATH_MAX], g_home_lib_rbx[PATH_MAX];
 static size_t g_bad1_len, g_bad2_len;
 static void redirect_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         char real[PATH_MAX]; uint32_t n = sizeof real;
-        if (_NSGetExecutablePath(real, &n) != 0) return;
-        char a[PATH_MAX]; strlcpy(a, real, sizeof a);
-        char app[PATH_MAX]; strlcpy(app, dirname(a), sizeof app);          // <app>
-        char c[PATH_MAX]; strlcpy(c, app, sizeof c);
-        snprintf(g_bad1, sizeof g_bad1, "%s/Resources/", dirname(c));       // <container>/Resources/
-        snprintf(g_bad2, sizeof g_bad2, "%s/../Resources/", app);           // <app>/../Resources/
-        snprintf(g_good, sizeof g_good, "%s/Studio/Resources/", app);
-        g_bad1_len = strlen(g_bad1); g_bad2_len = strlen(g_bad2);
+        if (_NSGetExecutablePath(real, &n) == 0) {
+            char a[PATH_MAX]; strlcpy(a, real, sizeof a);
+            char app[PATH_MAX]; strlcpy(app, dirname(a), sizeof app);          // <app>
+            char c[PATH_MAX]; strlcpy(c, app, sizeof c);
+            snprintf(g_bad1, sizeof g_bad1, "%s/Resources/", dirname(c));       // <container>/Resources/
+            snprintf(g_bad2, sizeof g_bad2, "%s/../Resources/", app);           // <app>/../Resources/
+            snprintf(g_good, sizeof g_good, "%s/Studio/Resources/", app);
+            g_bad1_len = strlen(g_bad1); g_bad2_len = strlen(g_bad2);
+        }
+        const char *home = getenv("HOME");
+        if (home && *home && strcmp(home, "/var/mobile") != 0 && strcmp(home, "/private/var/mobile") != 0) {
+            snprintf(g_home_lib_rbx, sizeof g_home_lib_rbx, "%s/Library/Roblox", home);
+        }
     });
 }
 // Returns p, or buf holding the redirected path.
@@ -343,9 +400,24 @@ static const char *redirect(const char *p, char *buf, size_t size) {
     const char *rest = NULL;
     if (g_bad1_len && strncmp(p, g_bad1, g_bad1_len) == 0) rest = p + g_bad1_len;
     else if (g_bad2_len && strncmp(p, g_bad2, g_bad2_len) == 0) rest = p + g_bad2_len;
-    if (!rest) return p;
-    snprintf(buf, size, "%s%s", g_good, rest);
-    return buf;
+    if (rest) {
+        snprintf(buf, size, "%s%s", g_good, rest);
+        return buf;
+    }
+    if (g_home_lib_rbx[0]) {
+        static const char kMob1[] = "/var/mobile/Library/Roblox";
+        static const char kMob2[] = "/private/var/mobile/Library/Roblox";
+        const char *tail = NULL;
+        if (strncmp(p, kMob1, sizeof kMob1 - 1) == 0 && (p[sizeof kMob1 - 1] == '\0' || p[sizeof kMob1 - 1] == '/'))
+            tail = p + sizeof kMob1 - 1;
+        else if (strncmp(p, kMob2, sizeof kMob2 - 1) == 0 && (p[sizeof kMob2 - 1] == '\0' || p[sizeof kMob2 - 1] == '/'))
+            tail = p + sizeof kMob2 - 1;
+        if (tail) {
+            snprintf(buf, size, "%s%s", g_home_lib_rbx, tail);
+            return buf;
+        }
+    }
+    return p;
 }
 static bool watched_path(const char *p) { return p && (strstr(p, "AppSettings") || strstr(p, ".pem") || strstr(p, ".xml")); }
 static int shim_stat(const char *p, struct stat *st) {
@@ -397,6 +469,31 @@ static char *shim_realpath(const char *p, char *out) {
     return realpath(q, out);
 }
 SHIM_INTERPOSE(shim_realpath, realpath)
+static int shim_mkdir(const char *p, mode_t mode) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return mkdir(q, mode);
+}
+SHIM_INTERPOSE(shim_mkdir, mkdir)
+static int shim_rmdir(const char *p) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return rmdir(q);
+}
+SHIM_INTERPOSE(shim_rmdir, rmdir)
+static int shim_unlink(const char *p) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return unlink(q);
+}
+SHIM_INTERPOSE(shim_unlink, unlink)
+static int shim_rename(const char *oldp, const char *newp) {
+    char b1[PATH_MAX], b2[PATH_MAX];
+    return rename(redirect(oldp, b1, sizeof b1), redirect(newp, b2, sizeof b2));
+}
+SHIM_INTERPOSE(shim_rename, rename)
+static int shim_chmod(const char *p, mode_t mode) {
+    char b[PATH_MAX]; const char *q = redirect(p, b, sizeof b);
+    return chmod(q, mode);
+}
+SHIM_INTERPOSE(shim_chmod, chmod)
 
 // Writable shared file mappings: Studio's MemoryProfilingStorage maps a file it ftruncates, then
 // writes into it. In the simulator the first write SIGBUSed at offset 0 (file shorter than the
