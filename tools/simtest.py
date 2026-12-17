@@ -452,6 +452,9 @@ def disasm_crash(app: Path, out: Path):
                     b"supportsfamily",
                     b"supportsfeatureset",
                     b"cookiekeyvaluestorage: reading from key",
+                    b"failed to fetch user info",
+                    b"authenticated : ",
+                    b"cacert.pem",
                 ]
                 targets[0x10ba1a28e] = "Studio.App.RenderScheduler.NoRenderBackend"
                 bundle_hits = []
@@ -518,8 +521,14 @@ def disasm_crash(app: Path, out: Path):
                 nm_out = sh(["nm", "-m", core]).stdout
                 stub_targets = {}
                 for line in nm_out.splitlines():
-                    if "supportsFamily" in line or "supportsFeatureSet" in line:
+                    if "supportsFamily" in line or "supportsFeatureSet" in line or "curl" in line.lower() or "sectrust" in line.lower():
                         xref_lines.append(f"  nm: {line.strip()}")
+                auth_flags = sorted(set(m.decode("ascii", "ignore") for m in re.findall(rb"(?:F(?:Flag|Int|String)|DF(?:Flag|Int|String))[A-Za-z0-9_]*(?:Login|Auth|Skip|Bypass|Offline|LocalPlace)[A-Za-z0-9_]*", data)))
+                xref_lines.append(f"### Auth/Login flags ({len(auth_flags)})")
+                for fl in auth_flags[:120]:
+                    xref_lines.append(f"  flag: {fl}")
+                pem_files = [str(p.relative_to(app)) for p in sorted(app.rglob("*")) if p.is_file() and p.suffix.lower() in (".pem", ".crt", ".cer")]
+                xref_lines.append(f"### Cert files: {pem_files[:30]}")
                 if targets or selref_vas:
                     all_target_vas = {**targets, **selref_vas}
                     pages = {va & ~0xfff for va in all_target_vas}
