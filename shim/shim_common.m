@@ -126,6 +126,7 @@ __attribute__((constructor)) static void rbxport_boot(void) {
     NSString *plugins = [bundle stringByAppendingPathComponent:@"qtplugins"];
     setenv("QT_PLUGIN_PATH", plugins.fileSystemRepresentation, 0);
     setenv("QT_QPA_PLATFORM", "ios", 0);  // Qt's UIKit plugin, Frameworks/libqios.dylib
+    setenv("QT_SCALE_FACTOR", "0.65", 0); // Fit desktop Studio UI on iPhone landscape screens
     setenv("QT_LOGGING_TO_CONSOLE", "1", 0);
     load_env_file("/var/mobile/Documents/rbxport.env");
 
@@ -1145,6 +1146,7 @@ static NSHTTPCookie *make_auth_cookie(NSString *key, NSString *val) {
         NSHTTPCookieName: key,
         NSHTTPCookieValue: val,
         NSHTTPCookieSecure: @"TRUE",
+        NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceNow:86400.0 * 365.0],
     }];
 }
 static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
@@ -1200,3 +1202,83 @@ __attribute__((constructor)) static void rbxport_hook_cookies(void) {
     Method m2 = class_getInstanceMethod(cls, @selector(cookies));
     if (m2) g_orig_cookies = method_setImplementation(m2, (IMP)shim_cookies);
 }
+
+// ---- Keychain fallback when kSecAttrAccessGroup / entitlements are missing (-34018) ----
+#import <Security/Security.h>
+static NSMutableDictionary<NSString *, NSData *> *g_kc_fallback;
+static NSString *kc_key(CFDictionaryRef q) {
+    if (!q) return nil;
+    NSDictionary *d = (__bridge NSDictionary *)q;
+    id svc = d[(__bridge id)kSecAttrService] ?: @"";
+    id acct = d[(__bridge id)kSecAttrAccount] ?: @"";
+    id srv = d[(__bridge id)kSecAttrServer] ?: @"";
+    return [NSString stringWithFormat:@"%@|%@|%@", svc, acct, srv];
+}
+static CFDictionaryRef kc_strip_group(CFDictionaryRef q) {
+    if (!q) return NULL;
+    NSMutableDictionary *m = [(__bridge NSDictionary *)q mutableCopy];
+    [m removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
+    return (__bridge_retained CFDictionaryRef)m;
+}
+static OSStatus shim_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    CFDictionaryRef q2 = kc_strip_group(query);
+    OSStatus st = SecItemCopyMatching(q2 ? q2 : query, result);
+    if (q2) CFRelease(q2);
+    if (st == errSecMissingEntitlement) {
+        NSString *k = kc_key(query);
+        NSData *v = nil;
+        @synchronized (g_kc_fallback) { v = k ? g_kc_fallback[k] : nil; }
+        if (!v) return errSecItemNotFound;
+        if (result) *result = CFBridgingRetain([v copy]);
+        return errSecSuccess;
+    }
+    return st;
+}
+static OSStatus shim_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    CFDictionaryRef a2 = kc_strip_group(attributes);
+    OSStatus st = SecItemAdd(a2 ? a2 : attributes, result);
+    if (a2) CFRelease(a2);
+    if (st == errSecMissingEntitlement) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ g_kc_fallback = [NSMutableDictionary new]; });
+        NSString *k = kc_key(attributes);
+        NSData *v = ((__bridge NSDictionary *)attributes)[(__bridge id)kSecValueData];
+        if (k && [v isKindOfClass:[NSData class]]) {
+            @synchronized (g_kc_fallback) { g_kc_fallback[k] = [v copy]; }
+            return errSecSuccess;
+        }
+    }
+    return st;
+}
+static OSStatus shim_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsToUpdate) {
+    CFDictionaryRef q2 = kc_strip_group(query), a2 = kc_strip_group(attrsToUpdate);
+    OSStatus st = SecItemUpdate(q2 ? q2 : query, a2 ? a2 : attrsToUpdate);
+    if (q2) CFRelease(q2);
+    if (a2) CFRelease(a2);
+    if (st == errSecMissingEntitlement) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ g_kc_fallback = [NSMutableDictionary new]; });
+        NSString *k = kc_key(query);
+        NSData *v = ((__bridge NSDictionary *)attrsToUpdate)[(__bridge id)kSecValueData];
+        if (k && [v isKindOfClass:[NSData class]]) {
+            @synchronized (g_kc_fallback) { g_kc_fallback[k] = [v copy]; }
+            return errSecSuccess;
+        }
+    }
+    return st;
+}
+static OSStatus shim_SecItemDelete(CFDictionaryRef query) {
+    CFDictionaryRef q2 = kc_strip_group(query);
+    OSStatus st = SecItemDelete(q2 ? q2 : query);
+    if (q2) CFRelease(q2);
+    if (st == errSecMissingEntitlement) {
+        NSString *k = kc_key(query);
+        if (k) @synchronized (g_kc_fallback) { [g_kc_fallback removeObjectForKey:k]; }
+        return errSecSuccess;
+    }
+    return st;
+}
+SHIM_INTERPOSE(shim_SecItemCopyMatching, SecItemCopyMatching)
+SHIM_INTERPOSE(shim_SecItemAdd, SecItemAdd)
+SHIM_INTERPOSE(shim_SecItemUpdate, SecItemUpdate)
+SHIM_INTERPOSE(shim_SecItemDelete, SecItemDelete)

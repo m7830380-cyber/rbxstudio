@@ -722,6 +722,7 @@ def cmd_shims(a):
     core = fwdir / "RbxShimCore.framework"
     core.mkdir(parents=True, exist_ok=True)
     run(cc + ["-install_name", "@rpath/RbxShimCore.framework/RbxShimCore", "-framework", "Foundation",
+              "-framework", "Security",
               "-framework", "Metal",
               "-I", sdir / "src", sdir / "src" / "shim_common.m", sdir / "src" / "RbxShimCore.m",
               cxx_obj, "-lc++", "-o", core / "RbxShimCore"])

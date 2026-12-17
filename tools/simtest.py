@@ -451,6 +451,7 @@ def disasm_crash(app: Path, out: Path):
                     b"renderbackend",
                     b"supportsfamily",
                     b"supportsfeatureset",
+                    b"cookiekeyvaluestorage: reading from key",
                 ]
                 targets[0x10ba1a28e] = "Studio.App.RenderScheduler.NoRenderBackend"
                 bundle_hits = []
