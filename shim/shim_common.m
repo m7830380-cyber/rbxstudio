@@ -792,7 +792,7 @@ static bool is_high_sat_debug_rgb8(uint8_t r, uint8_t g, uint8_t b) {
 }
 static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
-    if (w < 300 || h < 200) return NULL;
+    if (w == 0 || h == 0) return NULL;
     static CGColorSpaceRef cs;
     static dispatch_once_t csOnce;
     dispatch_once(&csOnce, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
@@ -881,11 +881,17 @@ static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
             }
         }
         if (isCG) {
-            CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
-            if (fixed) {
-                ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
-                CGImageRelease(fixed);
-                return;
+            size_t w = CGImageGetWidth((__bridge CGImageRef)contents);
+            size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
+            CGRect lb = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+            bool largeLayer = (lb.size.width >= 200.0 && lb.size.height >= 150.0);
+            if (largeLayer || (w >= 300 && h >= 200)) {
+                CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
+                if (fixed) {
+                    ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
+                    CGImageRelease(fixed);
+                    return;
+                }
             }
         }
     }
