@@ -27,11 +27,15 @@ void shim_log(const char *fmt, ...) {
 }
 
 static id shim_nil_imp(id self, SEL _cmd, ...) { return nil; }
+static id shim_self_imp(id self, SEL _cmd, ...) { return self; }
 
 BOOL shim_resolve(Class cls, SEL sel, BOOL meta) {
     Class target = meta ? object_getClass((id)cls) : cls;
-    class_addMethod(target, sel, (IMP)shim_nil_imp, "@@:");
-    shim_log("stub msg %c[%s %s]", meta ? '+' : '-', class_getName(cls), sel_getName(sel));
+    const char *name = sel_getName(sel);
+    BOOL is_init = !meta && strncmp(name, "init", 4) == 0 &&
+        (name[4] == '\0' || name[4] == ':' || (name[4] >= 'A' && name[4] <= 'Z'));
+    class_addMethod(target, sel, (IMP)(is_init ? shim_self_imp : shim_nil_imp), "@@:");
+    shim_log("stub msg %c[%s %s]", meta ? '+' : '-', class_getName(cls), name);
     return YES;
 }
 
