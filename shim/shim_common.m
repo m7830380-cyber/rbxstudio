@@ -1154,6 +1154,7 @@ static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
     else if ([key isEqualToString:@".ROBLOSECURITY"] || [key isEqualToString:@".ROBLOSECURITY12345678"]) val = @"_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_DUMMY";
     else if ([key isEqualToString:@"oauth2RefreshToken"] || [key isEqualToString:@"oauth2RefreshToken12345678"]) val = @"dummy_refresh_token";
     else if ([key isEqualToString:@"accessToken"] || [key isEqualToString:@"accessToken12345678"]) val = @"dummy_access_token";
+    else if ([key isEqualToString:@"expiresAtSecSinceEpoch"] || [key isEqualToString:@"expiresAtSecSinceEpoch12345678"]) val = @"4102444800";
     else if ([key isEqualToString:@"Cookies"]) val = @".ROBLOSECURITY";
     if (!val) return nil;
     NSMutableArray<NSHTTPCookie *> *out = [NSMutableArray arrayWithCapacity:3];
@@ -1167,8 +1168,8 @@ static NSArray<NSHTTPCookie *> *auth_cookies_dict(NSString *key) {
 }
 static NSArray<NSHTTPCookie *> *all_auth_cookies(void) {
     NSArray<NSString *> *keys = @[
-        @"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"Cookies",
-        @".ROBLOSECURITY12345678", @"oauth2RefreshToken12345678", @"accessToken12345678",
+        @"userid", @".ROBLOSECURITY", @"oauth2RefreshToken", @"accessToken", @"expiresAtSecSinceEpoch", @"Cookies",
+        @".ROBLOSECURITY12345678", @"oauth2RefreshToken12345678", @"accessToken12345678", @"expiresAtSecSinceEpoch12345678",
     ];
     NSMutableArray<NSHTTPCookie *> *arr = [NSMutableArray arrayWithCapacity:keys.count * 3];
     for (NSString *k in keys) {
