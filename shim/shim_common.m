@@ -1293,7 +1293,16 @@ id MTLCreateSystemDefaultDevice(void) {
     void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_NOLOAD);
     if (!metal) metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
     CFTypeRef (*real)(void) = metal ? (CFTypeRef (*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+    if (!real || (void *)real == (void *)MTLCreateSystemDefaultDevice) {
+        real = (CFTypeRef (*)(void))dlsym(RTLD_NEXT, "MTLCreateSystemDefaultDevice");
+    }
     id d = (real && (void *)real != (void *)MTLCreateSystemDefaultDevice) ? CFBridgingRelease(real()) : nil;
+    static int logged = 0;
+    if (!d || !logged) {
+        logged = 1;
+        shim_log("MTLCreateSystemDefaultDevice: metal=%p real=%p self=%p dev=%p",
+                 metal, (void *)real, (void *)MTLCreateSystemDefaultDevice, (__bridge void *)d);
+    }
     patch_device(d);
     return d;
 }
