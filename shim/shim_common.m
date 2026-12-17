@@ -745,9 +745,6 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
 // color (#CF1748) behind Metal docks on iOS. Detect and remap it to neutral Studio light-gray
 // (#ECEDF0) across CALayer.contents (QIOSBackingStore CGImage), CALayer/UIView backgroundColor,
 // and Metal render pass clearColor.
-static inline bool is_crimson_rgb8(int r, int g, int b) {
-    return (r >= 198 && r <= 216 && g >= 14 && g <= 34 && b >= 62 && b <= 82);
-}
 static inline bool is_crimson_rgbf(double r, double g, double b) {
     return (r >= 0.77 && r <= 0.85 && g >= 0.05 && g <= 0.14 && b >= 0.24 && b <= 0.33);
 }
@@ -788,11 +785,16 @@ static void shim_view_setbg(id self, SEL _cmd, id uicol) {
     }
     ((void (*)(id, SEL, id))g_orig_view_setbg)(self, _cmd, uicol);
 }
-static CGImageRef remap_crimson_cgimage(CGImageRef img) {
+static bool is_high_sat_debug_rgb8(uint8_t r, uint8_t g, uint8_t b) {
+    uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    return (mx - mn) >= 120 && mx >= 140 && mn <= 80;
+}
+static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
     size_t bpp = CGImageGetBitsPerPixel(img), bpc = CGImageGetBitsPerComponent(img);
     size_t bpr = CGImageGetBytesPerRow(img);
-    if (w < 32 || h < 32 || bpp != 32 || bpc != 8 || bpr < w * 4) return NULL;
+    if (w < 300 || h < 200 || bpp != 32 || bpc != 8 || bpr < w * 4) return NULL;
     CGDataProviderRef prov = CGImageGetDataProvider(img);
     if (!prov) return NULL;
     CFDataRef data = CGDataProviderCopyData(prov);
@@ -820,24 +822,47 @@ static CGImageRef remap_crimson_cgimage(CGImageRef img) {
         }
     }
 
-    // Fast O(1) 9-point probe so non-crimson backing stores pay near-zero cost
+    // Fast O(1) 9-point probe: Studio paints QMainWindow's backing store with a random
+    // high-saturation color (e.g. #CF1748 red, #651AC8 purple) each launch.
     static const double pts[9][2] = {
         {0.15, 0.30}, {0.50, 0.30}, {0.85, 0.30},
         {0.15, 0.55}, {0.50, 0.55}, {0.85, 0.55},
         {0.15, 0.85}, {0.50, 0.85}, {0.85, 0.85},
     };
-    int hits = 0;
+    uint8_t sr[9], sg[9], sb[9];
     for (int i = 0; i < 9; i++) {
         size_t px = (size_t)(pts[i][0] * (double)w);
         size_t py = (size_t)(pts[i][1] * (double)h);
         if (px >= w) px = w - 1;
         if (py >= h) py = h - 1;
         const uint8_t *p = src + py * bpr + px * 4;
-        if (is_crimson_rgb8(p[rOff], p[gOff], p[bOff])) hits++;
+        sr[i] = p[rOff]; sg[i] = p[gOff]; sb[i] = p[bOff];
     }
-    if (hits == 0) { CFRelease(data); return NULL; }
+    int bestCnt = 0;
+    uint8_t tr = 0, tg = 0, tb = 0;
+    for (int i = 0; i < 9; i++) {
+        if (!is_high_sat_debug_rgb8(sr[i], sg[i], sb[i])) continue;
+        int cnt = 0;
+        for (int j = 0; j < 9; j++) {
+            if (abs((int)sr[j] - (int)sr[i]) <= 3 &&
+                abs((int)sg[j] - (int)sg[i]) <= 3 &&
+                abs((int)sb[j] - (int)sb[i]) <= 3) cnt++;
+        }
+        if (cnt > bestCnt) {
+            bestCnt = cnt;
+            tr = sr[i]; tg = sg[i]; tb = sb[i];
+        }
+    }
+    if (bestCnt < 3) { CFRelease(data); return NULL; }
 
-    SHIM_ONCE("red-ui: remapping #CF1748 in CALayer.setContents: CGImage");
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            shim_log("red-ui: remapping solid debug bg rgb(%u,%u,%u) (hits=%d/9) -> #ECEDF0 in %zux%zu CGImage",
+                     tr, tg, tb, bestCnt, w, h);
+        }
+    }
     CFMutableDataRef mdata = CFDataCreateMutableCopy(NULL, (CFIndex)len, data);
     CFRelease(data);
     if (!mdata) return NULL;
@@ -846,7 +871,9 @@ static CGImageRef remap_crimson_cgimage(CGImageRef img) {
         uint8_t *row = dst + y * bpr;
         for (size_t x = 0; x < w; x++) {
             uint8_t *p = row + x * 4;
-            if (is_crimson_rgb8(p[rOff], p[gOff], p[bOff])) {
+            if (abs((int)p[rOff] - (int)tr) <= 4 &&
+                abs((int)p[gOff] - (int)tg) <= 4 &&
+                abs((int)p[bOff] - (int)tb) <= 4) {
                 p[rOff] = 236;
                 p[gOff] = 237;
                 p[bOff] = 240;
@@ -864,7 +891,7 @@ static CGImageRef remap_crimson_cgimage(CGImageRef img) {
 }
 static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
     if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
-        CGImageRef fixed = remap_crimson_cgimage((__bridge CGImageRef)contents);
+        CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
         if (fixed) {
             ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
             CGImageRelease(fixed);
