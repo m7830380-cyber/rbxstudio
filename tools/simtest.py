@@ -698,6 +698,7 @@ def disasm_crash(app: Path, out: Path):
                     b"supportsfeatureset",
                     b"cookiekeyvaluestorage: reading from key",
                     b"failed to fetch user info",
+                    b"invalid user info model",
                     b"authenticated : ",
                     b"cacert.pem",
                 ]
