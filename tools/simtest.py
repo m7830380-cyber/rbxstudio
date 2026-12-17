@@ -98,7 +98,7 @@ def make_sim_app(src: Path, dst: Path) -> dict:
         '    </Item>\n'
         '  </Item>\n'
         '  <Item class="Lighting" referent="RBX4">\n'
-        '    <Properties><string name="Name">Lighting</string><float name="Brightness">2</float></Properties>\n'
+        '    <Properties><string name="Name">Lighting</string><float name="Brightness">2</float><token name="Technology">1</token></Properties>\n'
         '  </Item>\n'
         '</roblox>\n'
     )
