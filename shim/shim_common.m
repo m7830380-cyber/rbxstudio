@@ -126,7 +126,6 @@ __attribute__((constructor)) static void rbxport_boot(void) {
     NSString *plugins = [bundle stringByAppendingPathComponent:@"qtplugins"];
     setenv("QT_PLUGIN_PATH", plugins.fileSystemRepresentation, 0);
     setenv("QT_QPA_PLATFORM", "ios", 0);  // Qt's UIKit plugin, Frameworks/libqios.dylib
-    setenv("QT_SCALE_FACTOR", "0.65", 0); // Fit desktop Studio UI on iPhone landscape screens
     setenv("QT_LOGGING_TO_CONSOLE", "1", 0);
     load_env_file("/var/mobile/Documents/rbxport.env");
 
@@ -1140,9 +1139,9 @@ static IMP g_orig_cookies_for_url;
 static IMP g_orig_cookies;
 static NSHTTPCookie *make_auth_cookie(NSString *key, NSString *val) {
     return [NSHTTPCookie cookieWithProperties:@{
-        NSHTTPCookieOriginURL: @"https://www.roblox.com/RobloxStudioAuth",
+        NSHTTPCookieOriginURL: [@"https://www.roblox.com/RobloxStudioAuth/" stringByAppendingString:key],
         NSHTTPCookieDomain: @"www.roblox.com",
-        NSHTTPCookiePath: @"/RobloxStudioAuth",
+        NSHTTPCookiePath: [@"/RobloxStudioAuth/" stringByAppendingString:key],
         NSHTTPCookieName: key,
         NSHTTPCookieValue: val,
         NSHTTPCookieSecure: @"TRUE",
