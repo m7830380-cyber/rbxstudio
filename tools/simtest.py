@@ -18,6 +18,7 @@ It never fails the job: the result is data for the next fix.
 from __future__ import annotations
 
 import argparse
+import http.client
 import re
 import json
 import os
@@ -266,36 +267,26 @@ def start_synth_auth_server(app_dir: Path, out: Path):
                 else:
                     # Proxy non-auth paths on apis/users.roblox.com to real upstream, or fallback to 200 {}
                     try:
-                        up_raw = socket.create_connection((sni, 443), timeout=10)
-                        up = ssl.create_default_context().wrap_socket(up_raw, server_hostname=sni)
-                        up.sendall(hdr_bytes + body)
-                        up_buf = b""
-                        up.settimeout(5.0)
-                        while True:
-                            try:
-                                c = up.recv(16384)
-                            except socket.timeout:
-                                break
-                            if not c:
-                                break
-                            up_buf += c
-                            if b"\r\n\r\n" in up_buf:
-                                h_end = up_buf.index(b"\r\n\r\n") + 4
-                                u_hdr = up_buf[:h_end].decode("latin1", "replace")
-                                u_cl = None
-                                for ul in u_hdr.split("\r\n"):
-                                    if ul.lower().startswith("content-length:"):
-                                        u_cl = int(ul.split(":", 1)[1].strip() or "0")
-                                if u_cl is not None and len(up_buf) >= h_end + u_cl:
-                                    break
-                        up.close()
-                        if up_buf:
-                            ss.sendall(up_buf)
-                            status_line = up_buf.split(b"\r\n", 1)[0].decode("latin1", "replace")
-                            log_http(f"PROXY {status_line} {method} https://{sni}{path}")
-                            if b"connection: close" in up_buf[:h_end].lower():
-                                return
-                            continue
+                        conn_up = http.client.HTTPSConnection(sni, 443, timeout=10)
+                        req_hdrs = {}
+                        for l in lines[1:]:
+                            if ":" in l:
+                                k, v = l.split(":", 1)
+                                if k.strip().lower() not in ("host", "content-length", "connection"):
+                                    req_hdrs[k.strip()] = v.strip()
+                        conn_up.request(method, path, body=body if body else None, headers=req_hdrs)
+                        uresp = conn_up.getresponse()
+                        ubody = uresp.read()
+                        conn_up.close()
+                        out_hdrs = [f"HTTP/1.1 {uresp.status} {uresp.reason}"]
+                        for k, v in uresp.getheaders():
+                            if k.lower() not in ("transfer-encoding", "content-length", "connection"):
+                                out_hdrs.append(f"{k}: {v}")
+                        out_hdrs.append(f"Content-Length: {len(ubody)}")
+                        out_hdrs.append("Connection: keep-alive")
+                        ss.sendall(("\r\n".join(out_hdrs) + "\r\n\r\n").encode("latin1") + ubody)
+                        log_http(f"PROXY {uresp.status} {method} https://{sni}{path} ({len(ubody)}b)")
+                        continue
                     except Exception as e:
                         log_http(f"PROXYERR {method} https://{sni}{path}: {e!r}")
                     fb = b"{}"
