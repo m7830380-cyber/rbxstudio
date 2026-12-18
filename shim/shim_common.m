@@ -1719,6 +1719,62 @@ int shim_UCKeyTranslate(const void *layout, uint16_t code, uint16_t action, uint
     return 0;
 }
 
+// ---- Quartz Event Services / macOS Cursor (used by Studio 3D viewport right-click look) ----
+// Studio calls CGEventCreate(NULL) -> CGEventGetLocation(ev) -> CFRelease(ev) during mouse drag.
+// Returning NULL from CGEventCreate causes CFRelease(NULL) -> SIGTRAP (CFRelease.cold.1).
+static CGPoint g_rbx_virtual_cursor = { 0.0, 0.0 };
+
+void rbxport_set_virtual_cursor(double x, double y) {
+    g_rbx_virtual_cursor = CGPointMake(x, y);
+}
+
+const void *shim_CGEventCreate(const void *source) __asm__("_CGEventCreate");
+const void *shim_CGEventCreate(const void *source) {
+    (void)source;
+    CGPoint pt = g_rbx_virtual_cursor;
+    return CFBridgingRetain(@[ @(pt.x), @(pt.y) ]);
+}
+
+CGPoint shim_CGEventGetLocation(const void *event) __asm__("_CGEventGetLocation");
+CGPoint shim_CGEventGetLocation(const void *event) {
+    if (event && CFGetTypeID(event) == CFArrayGetTypeID()) {
+        NSArray *arr = (__bridge NSArray *)event;
+        if (arr.count >= 2) {
+            return CGPointMake([arr[0] doubleValue], [arr[1] doubleValue]);
+        }
+    }
+    return g_rbx_virtual_cursor;
+}
+
+const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType, CGPoint mouseCursorPosition, uint32_t mouseButton)
+    __asm__("_CGEventCreateMouseEvent");
+const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType, CGPoint mouseCursorPosition, uint32_t mouseButton) {
+    (void)source; (void)mouseType; (void)mouseButton;
+    return CFBridgingRetain(@[ @(mouseCursorPosition.x), @(mouseCursorPosition.y) ]);
+}
+
+int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) __asm__("_CGWarpMouseCursorPosition");
+int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) {
+    SHIM_ONCE("CGWarpMouseCursorPosition");
+    g_rbx_virtual_cursor = newCursorPosition;
+    return 0;
+}
+
+int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) __asm__("_CGDisplayMoveCursorToPoint");
+int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) {
+    (void)display;
+    SHIM_ONCE("CGDisplayMoveCursorToPoint");
+    g_rbx_virtual_cursor = point;
+    return 0;
+}
+
+int32_t shim_CGAssociateMouseAndMouseCursorPosition(bool connected) __asm__("_CGAssociateMouseAndMouseCursorPosition");
+int32_t shim_CGAssociateMouseAndMouseCursorPosition(bool connected) {
+    (void)connected;
+    SHIM_ONCE("CGAssociateMouseAndMouseCursorPosition");
+    return 0;
+}
+
 // ---- -[NSView displayLinkWithTarget:selector:] (macOS 14) -> CADisplayLink ----
 static id view_display_link(id self, SEL _cmd, id target, SEL action) {
     return ((id (*)(Class, SEL, id, SEL))objc_msgSend)(objc_getClass("CADisplayLink"),

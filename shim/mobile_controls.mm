@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <dlfcn.h>
 
 // ---- Qt event injection helpers ----
 
@@ -226,10 +227,21 @@ static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, 
 
 static int g_mouse_log_count = 0;
 
+static void rbx_update_virtual_cursor(double gx, double gy) {
+    static void (*fn)(double, double) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (void (*)(double, double))dlsym(RTLD_DEFAULT, "rbxport_set_virtual_cursor");
+    }
+    if (fn) fn(gx, gy);
+}
+
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                            Qt::MouseButton btn, Qt::MouseButtons buttons) {
     if (!w || !w->isVisible()) return;
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
+    rbx_update_virtual_cursor(global.x(), global.y());
     if (g_mouse_log_count < 10) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
