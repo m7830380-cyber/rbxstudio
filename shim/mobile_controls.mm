@@ -2,9 +2,13 @@
 // Injects real Qt keyboard, mouse (right/middle drag for orbit/pan), and wheel (zoom) events
 // into Studio's active / 3D viewport QWindow.
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QEvent>
+#include <QtCore/QMetaObject>
 #include <QtCore/QPoint>
 #include <QtCore/QPointF>
+#include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
@@ -673,7 +677,102 @@ static void rbx_send_wheel(int deltaY) {
 
 static RbxMobileControlsWindow *g_ctrl_win = nil;
 
+// ---- QIOSTextInputResponder focus-change IME crash guard ----
+// When Qt switches focus (e.g. Play Solo activating the PlayClient viewport tab),
+// QIOSInputContext::setFocusObject() calls reset() -> -[QIOSTextInputResponder setMarkedText:nil ...],
+// AFTER QGuiApplication::focusObject() has already moved to the new widget. That blasts an empty
+// QInputMethodEvent into the newly focused PlayClient viewport before its internals are ready,
+// crashing with SIGSEGV (fault=0x0) in RobloxStudioCore.
+// Fix: track which QObject actually had active marked text. If setMarkedText:(nil/"") or unmarkText
+// is called when focusObject() is a different QObject, let QIOSTextInputResponder clear its own
+// UIKit ivars but suppress sendEventToFocusObject: so no stale QInputMethodEvent is sent.
+
+static QPointer<QObject> g_ime_active_focus;
+static bool g_ime_suppress_send = false;
+
+static void (*g_orig_setMarkedText)(id, SEL, NSString *, NSRange) = nullptr;
+static void (*g_orig_unmarkText)(id, SEL) = nullptr;
+static uintptr_t (*g_orig_sendEventToFocusObject)(id, SEL, QEvent *) = nullptr;
+
+static void rbx_swizzled_setMarkedText(id self, SEL _cmd, NSString *markedText, NSRange selectedRange) {
+    QObject *focus = QGuiApplication::focusObject();
+    BOOL empty = (markedText == nil || markedText.length == 0);
+    if (empty) {
+        if (!focus || g_ime_active_focus.data() != focus) {
+            const char *cls = (focus && focus->metaObject()) ? focus->metaObject()->className() : "null";
+            fprintf(stderr, "ime_guard: suppressing stale empty setMarkedText on %s\n", cls);
+            fflush(stderr);
+            g_ime_active_focus = nullptr;
+            bool prev = g_ime_suppress_send;
+            g_ime_suppress_send = true;
+            if (g_orig_setMarkedText) g_orig_setMarkedText(self, _cmd, markedText, selectedRange);
+            g_ime_suppress_send = prev;
+            return;
+        }
+        g_ime_active_focus = nullptr;
+        if (g_orig_setMarkedText) g_orig_setMarkedText(self, _cmd, markedText, selectedRange);
+        return;
+    }
+    g_ime_active_focus = focus;
+    if (g_orig_setMarkedText) g_orig_setMarkedText(self, _cmd, markedText, selectedRange);
+}
+
+static void rbx_swizzled_unmarkText(id self, SEL _cmd) {
+    QObject *focus = QGuiApplication::focusObject();
+    if (!focus || g_ime_active_focus.data() != focus) {
+        g_ime_active_focus = nullptr;
+        bool prev = g_ime_suppress_send;
+        g_ime_suppress_send = true;
+        if (g_orig_unmarkText) g_orig_unmarkText(self, _cmd);
+        g_ime_suppress_send = prev;
+        return;
+    }
+    g_ime_active_focus = nullptr;
+    if (g_orig_unmarkText) g_orig_unmarkText(self, _cmd);
+}
+
+static uintptr_t rbx_swizzled_sendEventToFocusObject(id self, SEL _cmd, QEvent *event) {
+    if (g_ime_suppress_send) return 0;
+    if (g_orig_sendEventToFocusObject) return g_orig_sendEventToFocusObject(self, _cmd, event);
+    return 0;
+}
+
+static void rbx_install_ime_crash_guard(void) {
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+
+    Class cls = objc_getClass("QIOSTextInputResponder");
+    if (!cls) {
+        fprintf(stderr, "ime_guard: QIOSTextInputResponder class not found\n");
+        fflush(stderr);
+        return;
+    }
+
+    int okSet = 0, okUnmark = 0, okSend = 0;
+    if (Method m = class_getInstanceMethod(cls, @selector(setMarkedText:selectedRange:))) {
+        g_orig_setMarkedText = (void (*)(id, SEL, NSString *, NSRange))method_setImplementation(
+            m, (IMP)rbx_swizzled_setMarkedText);
+        okSet = (g_orig_setMarkedText != nullptr);
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(unmarkText))) {
+        g_orig_unmarkText = (void (*)(id, SEL))method_setImplementation(
+            m, (IMP)rbx_swizzled_unmarkText);
+        okUnmark = (g_orig_unmarkText != nullptr);
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(sendEventToFocusObject:))) {
+        g_orig_sendEventToFocusObject = (uintptr_t (*)(id, SEL, QEvent *))method_setImplementation(
+            m, (IMP)rbx_swizzled_sendEventToFocusObject);
+        okSend = (g_orig_sendEventToFocusObject != nullptr);
+    }
+    fprintf(stderr, "ime_guard: hooked QIOSTextInputResponder (setMarkedText=%d unmarkText=%d sendEvent=%d)\n",
+            okSet, okUnmark, okSend);
+    fflush(stderr);
+}
+
 extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_controls_delayed(void) {
+    rbx_install_ime_crash_guard();
+
     // CI-only Play Solo autotest hook (strictly env-gated, never active on real devices).
     const char *autoPlay = getenv("RBXPORT_AUTOTEST_PLAY_S");
     if (autoPlay && atoi(autoPlay) > 0) {
