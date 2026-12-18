@@ -12,6 +12,7 @@
 #include <QtGui/QWheelEvent>
 #include <QtGui/QWindow>
 #include <stdlib.h>
+#include <stdio.h>
 #include <math.h>
 
 // ---- Qt event injection helpers ----
@@ -43,16 +44,129 @@ static QWindow *rbx_find_key_window(void) {
     return rbx_find_viewport_window();
 }
 
-static void rbx_send_key(int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
-    QWindow *w = rbx_find_key_window();
-    if (!w) return;
-    QEvent::Type t = press ? QEvent::KeyPress : QEvent::KeyRelease;
-    QCoreApplication::postEvent(w, new QKeyEvent(t, qtKey, mods, text));
+static bool g_shift_held = false;
+
+// Map Qt::Key to macOS Carbon kVK_* virtual keycode.
+// Roblox Studio's macOS Qt input handler reads QKeyEvent::nativeVirtualKey()
+// (where 0x00 == kVK_ANSI_A!). Without this, every synthetic QKeyEvent defaults
+// to nativeVirtualKey == 0 and Studio treats every key as 'A'.
+static quint32 rbx_qt_to_macos_vk(int qtKey) {
+    switch (qtKey) {
+        case Qt::Key_A: return 0x00;
+        case Qt::Key_S: return 0x01;
+        case Qt::Key_D: return 0x02;
+        case Qt::Key_F: return 0x03;
+        case Qt::Key_H: return 0x04;
+        case Qt::Key_G: return 0x05;
+        case Qt::Key_Z: return 0x06;
+        case Qt::Key_X: return 0x07;
+        case Qt::Key_C: return 0x08;
+        case Qt::Key_V: return 0x09;
+        case Qt::Key_B: return 0x0B;
+        case Qt::Key_Q: return 0x0C;
+        case Qt::Key_W: return 0x0D;
+        case Qt::Key_E: return 0x0E;
+        case Qt::Key_R: return 0x0F;
+        case Qt::Key_Y: return 0x10;
+        case Qt::Key_T: return 0x11;
+        case Qt::Key_1: return 0x12;
+        case Qt::Key_2: return 0x13;
+        case Qt::Key_3: return 0x14;
+        case Qt::Key_4: return 0x15;
+        case Qt::Key_6: return 0x16;
+        case Qt::Key_5: return 0x17;
+        case Qt::Key_Equal: return 0x18;
+        case Qt::Key_9: return 0x19;
+        case Qt::Key_7: return 0x1A;
+        case Qt::Key_Minus: return 0x1B;
+        case Qt::Key_8: return 0x1C;
+        case Qt::Key_0: return 0x1D;
+        case Qt::Key_BracketRight: return 0x1E;
+        case Qt::Key_O: return 0x1F;
+        case Qt::Key_U: return 0x20;
+        case Qt::Key_BracketLeft: return 0x21;
+        case Qt::Key_I: return 0x22;
+        case Qt::Key_P: return 0x23;
+        case Qt::Key_Return: return 0x24;
+        case Qt::Key_Enter: return 0x4C;
+        case Qt::Key_L: return 0x25;
+        case Qt::Key_J: return 0x26;
+        case Qt::Key_Apostrophe: return 0x27;
+        case Qt::Key_K: return 0x28;
+        case Qt::Key_Semicolon: return 0x29;
+        case Qt::Key_Backslash: return 0x2A;
+        case Qt::Key_Comma: return 0x2B;
+        case Qt::Key_Slash: return 0x2C;
+        case Qt::Key_N: return 0x2D;
+        case Qt::Key_M: return 0x2E;
+        case Qt::Key_Period: return 0x2F;
+        case Qt::Key_Tab: return 0x30;
+        case Qt::Key_Space: return 0x31;
+        case Qt::Key_QuoteLeft: return 0x32;
+        case Qt::Key_Backspace: return 0x33;
+        case Qt::Key_Escape: return 0x35;
+        case Qt::Key_Control: return 0x37; // kVK_Command (Qt maps ControlModifier to Cmd on macOS)
+        case Qt::Key_Shift: return 0x38;
+        case Qt::Key_Alt: return 0x3A;
+        case Qt::Key_Meta: return 0x3B;    // kVK_Control
+        case Qt::Key_Delete: return 0x75;
+        case Qt::Key_F1: return 0x7A;
+        case Qt::Key_F2: return 0x78;
+        case Qt::Key_F3: return 0x63;
+        case Qt::Key_F4: return 0x76;
+        case Qt::Key_F5: return 0x60;
+        case Qt::Key_F6: return 0x61;
+        case Qt::Key_F7: return 0x62;
+        case Qt::Key_F8: return 0x64;
+        case Qt::Key_Left: return 0x7B;
+        case Qt::Key_Right: return 0x7C;
+        case Qt::Key_Down: return 0x7D;
+        case Qt::Key_Up: return 0x7E;
+        default: return 0xFF; // Never 0 (kVK_ANSI_A)
+    }
 }
 
-static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
-    rbx_send_key(qtKey, true, mods, text);
-    rbx_send_key(qtKey, false, mods, text);
+static quint32 rbx_qt_to_macos_mods(Qt::KeyboardModifiers mods) {
+    quint32 m = 0;
+    if (mods & Qt::ShiftModifier)   m |= 0x020000; // NSEventModifierFlagShift
+    if (mods & Qt::ControlModifier) m |= 0x100000; // NSEventModifierFlagCommand
+    if (mods & Qt::AltModifier)     m |= 0x080000; // NSEventModifierFlagOption
+    if (mods & Qt::MetaModifier)    m |= 0x040000; // NSEventModifierFlagControl
+    return m;
+}
+
+static QString rbx_default_key_text(int qtKey, Qt::KeyboardModifiers mods) {
+    if (qtKey >= Qt::Key_A && qtKey <= Qt::Key_Z) {
+        char base = (mods & Qt::ShiftModifier) ? 'A' : 'a';
+        return QString(QChar(base + (qtKey - Qt::Key_A)));
+    }
+    if (qtKey >= Qt::Key_0 && qtKey <= Qt::Key_9) {
+        return QString(QChar('0' + (qtKey - Qt::Key_0)));
+    }
+    if (qtKey == Qt::Key_Space) return QStringLiteral(" ");
+    if (qtKey == Qt::Key_Return || qtKey == Qt::Key_Enter) return QStringLiteral("\r");
+    return QString();
+}
+
+static void rbx_send_key_to(QWindow *w, int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
+    if (!w) return;
+    if (g_shift_held && qtKey != Qt::Key_Shift) mods |= Qt::ShiftModifier;
+    QEvent::Type t = press ? QEvent::KeyPress : QEvent::KeyRelease;
+    quint32 vk = rbx_qt_to_macos_vk(qtKey);
+    quint32 nmods = rbx_qt_to_macos_mods(mods);
+    QString keyText = text.isEmpty() ? rbx_default_key_text(qtKey, mods) : text;
+    QCoreApplication::postEvent(w, new QKeyEvent(t, qtKey, mods, vk, vk, nmods, keyText));
+}
+
+static void rbx_send_key(int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString(), bool preferViewport = false) {
+    QWindow *w = preferViewport ? rbx_find_viewport_window() : rbx_find_key_window();
+    if (!w) w = preferViewport ? rbx_find_key_window() : rbx_find_viewport_window();
+    rbx_send_key_to(w, qtKey, press, mods, text);
+}
+
+static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString(), bool preferViewport = false) {
+    rbx_send_key(qtKey, true, mods, text, preferViewport);
+    rbx_send_key(qtKey, false, mods, text, preferViewport);
 }
 
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
@@ -111,7 +225,7 @@ static void rbx_send_wheel(int deltaY) {
 - (void)setKey:(int)qtKey held:(BOOL)want state:(BOOL *)cur {
     if (*cur == want) return;
     *cur = want;
-    rbx_send_key(qtKey, want);
+    rbx_send_key(qtKey, want, Qt::NoModifier, QString(), true);
 }
 
 - (void)updateWithPoint:(CGPoint)pt {
@@ -439,10 +553,13 @@ static void rbx_send_wheel(int deltaY) {
     [bDel addTarget:self action:@selector(actDelete) forControlEvents:UIControlEventTouchUpInside];
     UIButton *bUndo = [self makeBtn:@"Undo" size:CGSizeMake(40, 30)];
     [bUndo addTarget:self action:@selector(actUndo) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *bJump = [self makeBtn:@"Jump" size:CGSizeMake(40, 30)];
+    [bJump addTarget:self action:@selector(keySpaceDown) forControlEvents:UIControlEventTouchDown];
+    [bJump addTarget:self action:@selector(keySpaceUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     UIButton *bKB = [self makeBtn:@"KB" size:CGSizeMake(32, 30)];
     [bKB addTarget:self action:@selector(toggleKeyboard) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[bSel, bMov, bScl, bRot, bFoc, bDel, bUndo, bKB]];
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[bSel, bMov, bScl, bRot, bFoc, bDel, bUndo, bJump, bKB]];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     bar.axis = UILayoutConstraintAxisHorizontal;
     bar.spacing = 4.0;
@@ -496,14 +613,17 @@ static void rbx_send_wheel(int deltaY) {
     [self.togglePill setTitle:(self.expanded ? @"Controls" : @"Show Pad") forState:UIControlStateNormal];
 }
 
-- (void)keyEDown { rbx_send_key(Qt::Key_E, true); }
-- (void)keyEUp   { rbx_send_key(Qt::Key_E, false); }
-- (void)keyQDown { rbx_send_key(Qt::Key_Q, true); }
-- (void)keyQUp   { rbx_send_key(Qt::Key_Q, false); }
+- (void)keyEDown { rbx_send_key(Qt::Key_E, true, Qt::NoModifier, QString(), true); }
+- (void)keyEUp   { rbx_send_key(Qt::Key_E, false, Qt::NoModifier, QString(), true); }
+- (void)keyQDown { rbx_send_key(Qt::Key_Q, true, Qt::NoModifier, QString(), true); }
+- (void)keyQUp   { rbx_send_key(Qt::Key_Q, false, Qt::NoModifier, QString(), true); }
+- (void)keySpaceDown { rbx_send_key(Qt::Key_Space, true, Qt::NoModifier, QStringLiteral(" "), true); }
+- (void)keySpaceUp   { rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" "), true); }
 
 - (void)toggleShift {
     self.shiftHeld = !self.shiftHeld;
-    rbx_send_key(Qt::Key_Shift, self.shiftHeld);
+    g_shift_held = self.shiftHeld;
+    rbx_send_key(Qt::Key_Shift, self.shiftHeld, Qt::NoModifier, QString(), true);
     self.shiftBtn.backgroundColor = self.shiftHeld
         ? [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:0.85]
         : [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.62];
@@ -540,7 +660,7 @@ static void rbx_send_wheel(int deltaY) {
 - (void)toolMov  { rbx_tap_key(Qt::Key_2, Qt::ControlModifier); }
 - (void)toolScl  { rbx_tap_key(Qt::Key_3, Qt::ControlModifier); }
 - (void)toolRot  { rbx_tap_key(Qt::Key_4, Qt::ControlModifier); }
-- (void)actFocus { rbx_tap_key(Qt::Key_F); }
+- (void)actFocus { rbx_tap_key(Qt::Key_F, Qt::NoModifier, QString(), true); }
 - (void)actDelete { rbx_tap_key(Qt::Key_Backspace); }
 - (void)actUndo  { rbx_tap_key(Qt::Key_Z, Qt::ControlModifier); }
 
@@ -554,6 +674,31 @@ static void rbx_send_wheel(int deltaY) {
 static RbxMobileControlsWindow *g_ctrl_win = nil;
 
 extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_controls_delayed(void) {
+    // CI-only Play Solo autotest hook (strictly env-gated, never active on real devices).
+    const char *autoPlay = getenv("RBXPORT_AUTOTEST_PLAY_S");
+    if (autoPlay && atoi(autoPlay) > 0) {
+        int delayS = atoi(autoPlay);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayS * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            const auto wins = QGuiApplication::allWindows();
+            QWindow *top = nullptr;
+            qint64 topArea = 0;
+            for (QWindow *w : wins) {
+                if (!w || !w->isVisible() || w->parent() != nullptr) continue;
+                qint64 area = (qint64)w->width() * (qint64)w->height();
+                if (area > topArea) { topArea = area; top = w; }
+            }
+            QWindow *vp = rbx_find_viewport_window();
+            fprintf(stderr, "autotest: triggering F5 Play Solo (allWindows=%d top=%p vp=%p)\n",
+                    (int)wins.size(), (void *)top, (void *)vp);
+            fflush(stderr);
+            QWindow *target = top ? top : vp;
+            if (target) {
+                rbx_send_key_to(target, Qt::Key_F5, true);
+                rbx_send_key_to(target, Qt::Key_F5, false);
+            }
+        });
+    }
+
     const char *synth = getenv("RBXPORT_SYNTH_AUTH");
     const char *direct = getenv("RBXPORT_DIRECT");
     if ((synth && *synth == '1') || (direct && *direct == '1')) return;

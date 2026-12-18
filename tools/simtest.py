@@ -450,6 +450,7 @@ def main():
     child = {"RBXPORT_LOG": str(out / "port.log"), "RBXPORT_SYNTH_AUTH": "1",
              "RBXPORT_SYNTH_PORT": str(synth_port),
              "RBXPORT_LAUNCHER_AUTOLAUNCH_S": "6",
+             "RBXPORT_AUTOTEST_PLAY_S": "80",
              "QT_DEBUG_PLUGINS": "1", "QT_FORCE_STDERR_LOGGING": "1",
              # Metal API validation errors (warnings disabled so redundant-set spam does not drown the log).
              "MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog", "MTL_DEBUG_LAYER_WARNING_MODE": "ignore"}
