@@ -1260,7 +1260,7 @@ def cmd_uikit(a):
     mimalloc = sorted(str(f) for f in app.rglob("*mimalloc*") if f.is_file() and is_macho(f))
     info["mimalloc"] = [os.path.relpath(f, app) for f in mimalloc]
     run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
-         "-fobjc-arc", "-O1", "-framework", "Foundation", "-framework", "UIKit",
+         "-fobjc-arc", "-O1", "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics",
          "-Wl,-rpath,@executable_path/Frameworks",
          "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m", REPO / "shim" / "launcher_ui.m",
          # Linked (not dlopened) so RbxShimCore loads at launch: dyld only honours __interpose
