@@ -17,6 +17,7 @@
 #include <QtGui/QWindow>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <math.h>
 
 // ---- Qt event injection helpers ----
@@ -52,10 +53,13 @@ static QWindow *rbx_find_key_window(void) {
 }
 
 static QWindow *rbx_find_viewport_window(void) {
-    // Only pick a child QWindow if it is exposed AND explicitly looks like a 3D viewport
-    // (Studio creates ~90+ child QWindows for docks/ribbons/hidden tabs).
-    // Otherwise fall back to the top-level focus window so Qt hit-tests center-screen
-    // into the active 3D viewport widget.
+    // 1. Prefer QEngineWidgetWindow (Studio's actual 3D viewport QWindow).
+    //    During Play Solo multiple QEngineWidgetWindows may exist (Edit + PlayClient);
+    //    using >= prefers the most recently created exposed one of equal/larger size.
+    // 2. Fall back to other explicitly named viewport/render child QWindows.
+    // 3. Otherwise fall back to the top-level focus window.
+    QWindow *bestEngine = nullptr;
+    qint64 bestEngineArea = 0;
     QWindow *bestNamed = nullptr;
     qint64 bestNamedArea = 0;
     const auto wins = QGuiApplication::allWindows();
@@ -65,16 +69,22 @@ static QWindow *rbx_find_viewport_window(void) {
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
         if (area < 10000) continue;
         QString name = w->objectName();
-        if (name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive) ||
-            name.contains(QStringLiteral("Viewport"), Qt::CaseInsensitive) ||
-            name.contains(QStringLiteral("Render"), Qt::CaseInsensitive) ||
-            name.contains(QStringLiteral("Game"), Qt::CaseInsensitive)) {
-            if (area > bestNamedArea) {
+        if (name.contains(QStringLiteral("QEngineWidget"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive)) {
+            if (area >= bestEngineArea) {
+                bestEngineArea = area;
+                bestEngine = w;
+            }
+        } else if (name.contains(QStringLiteral("Viewport"), Qt::CaseInsensitive) ||
+                   name.contains(QStringLiteral("Render"), Qt::CaseInsensitive) ||
+                   name.contains(QStringLiteral("Game"), Qt::CaseInsensitive)) {
+            if (area >= bestNamedArea) {
                 bestNamedArea = area;
                 bestNamed = w;
             }
         }
     }
+    if (bestEngine) return bestEngine;
     if (bestNamed) return bestNamed;
     return rbx_find_key_window();
 }
@@ -214,10 +224,21 @@ static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, 
     rbx_send_key(qtKey, false, mods, text);
 }
 
+static int g_mouse_log_count = 0;
+
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                            Qt::MouseButton btn, Qt::MouseButtons buttons) {
-    if (!w) return;
+    if (!w || !w->isVisible()) return;
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
+    if (g_mouse_log_count < 10) {
+        g_mouse_log_count++;
+        QByteArray wName = w->objectName().toUtf8();
+        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) win=%p(%s)\n",
+                (int)type, (unsigned)btn, (unsigned)buttons,
+                local.x(), local.y(), global.x(), global.y(),
+                (void *)w, wName.constData());
+        fflush(stderr);
+    }
     QCoreApplication::postEvent(w, new QMouseEvent(type, local, global, btn, buttons, Qt::NoModifier));
 }
 
@@ -326,12 +347,13 @@ static void rbx_send_wheel(int deltaY) {
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, assign) BOOL panMode; // NO = RightButton (orbit/look), YES = MiddleButton (pan)
 @property (nonatomic, assign) CGPoint lastTouch;
-@property (nonatomic, assign) QPointF virtualPos;
-@property (nonatomic, assign) QWindow *activeWin;
 @property (nonatomic, assign) Qt::MouseButton activeBtn;
 @end
 
-@implementation RbxLookPadView
+@implementation RbxLookPadView {
+    QPointer<QWindow> _activeWin;
+    QPointF _virtualPos;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -362,32 +384,38 @@ static void rbx_send_wheel(int deltaY) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
     QWindow *w = rbx_find_viewport_window();
     if (!w) return;
-    self.activeWin = w;
+    _activeWin = w;
     self.activeBtn = self.panMode ? Qt::MiddleButton : Qt::RightButton;
-    self.lastTouch = [touches.anyObject locationInView:self];
-    self.virtualPos = QPointF(w->width() * 0.5, w->height() * 0.5);
-    rbx_send_mouse(w, QEvent::MouseButtonPress, self.virtualPos, self.activeBtn, self.activeBtn);
+    self.lastTouch = [touch locationInView:self];
+    _virtualPos = QPointF(w->width() * 0.5, w->height() * 0.5);
+    rbx_send_mouse(w, QEvent::MouseButtonPress, _virtualPos, self.activeBtn, self.activeBtn);
     self.backgroundColor = [UIColor colorWithRed:0.15 green:0.32 blue:0.60 alpha:0.65];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    if (!self.activeWin) return;
-    CGPoint pt = [touches.anyObject locationInView:self];
+    QWindow *w = _activeWin.data();
+    if (!w) return;
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    CGPoint pt = [touch locationInView:self];
     CGFloat dx = (pt.x - self.lastTouch.x) * 1.6;
     CGFloat dy = (pt.y - self.lastTouch.y) * 1.6;
     self.lastTouch = pt;
-    self.virtualPos = QPointF(self.virtualPos.x() + dx, self.virtualPos.y() + dy);
-    rbx_send_mouse(self.activeWin, QEvent::MouseMove, self.virtualPos, Qt::NoButton, self.activeBtn);
+    _virtualPos = QPointF(_virtualPos.x() + dx, _virtualPos.y() + dy);
+    rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, self.activeBtn);
 }
 
 - (void)endLook {
-    if (self.activeWin) {
-        rbx_send_mouse(self.activeWin, QEvent::MouseButtonRelease, self.virtualPos, self.activeBtn, Qt::NoButton);
-        self.activeWin = nullptr;
+    QWindow *w = _activeWin.data();
+    if (w) {
+        rbx_send_mouse(w, QEvent::MouseButtonRelease, _virtualPos, self.activeBtn, Qt::NoButton);
     }
+    _activeWin = nullptr;
     self.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.55];
 }
 
@@ -468,11 +496,41 @@ static void rbx_send_wheel(int deltaY) {
 }
 @end
 
+static NSString *const kPrefControlsLayout = @"RbxPortControlsLayoutV1";
+static NSString *const kPrefControlsOpacity = @"RbxPortControlsOpacity";
+
+typedef struct {
+    const char *key;
+    CGFloat w, h;
+    CGFloat defX, defY; // normalized [0..1] center within safe area
+} RbxCtrlDef;
+
+static const RbxCtrlDef kRbxCtrlDefs[] = {
+    { "joystick",   108.0, 108.0, 0.09, 0.80 },
+    { "leftCol",     42.0, 104.0, 0.21, 0.80 },
+    { "lookPad",    112.0, 108.0, 0.91, 0.80 },
+    { "rightCol",    44.0, 106.0, 0.79, 0.80 },
+    { "actionBar",  356.0,  32.0, 0.50, 0.93 },
+    { "togglePill",  74.0,  28.0, 0.93, 0.06 },
+};
+
+static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
+    const char *ck = key.UTF8String;
+    if (!ck) return NULL;
+    for (size_t i = 0; i < sizeof(kRbxCtrlDefs) / sizeof(kRbxCtrlDefs[0]); i++) {
+        if (strcmp(kRbxCtrlDefs[i].key, ck) == 0) return &kRbxCtrlDefs[i];
+    }
+    return NULL;
+}
+
 @interface RbxMobileControlsVC : UIViewController
 @property (nonatomic, strong) UIView *controlsContainer;
 @property (nonatomic, strong) UIButton *togglePill;
 @property (nonatomic, strong) RbxJoystickView *joystick;
+@property (nonatomic, strong) UIStackView *leftCol;
 @property (nonatomic, strong) RbxLookPadView *lookPad;
+@property (nonatomic, strong) UIStackView *rightCol;
+@property (nonatomic, strong) UIStackView *actionBar;
 @property (nonatomic, strong) UIButton *panBtn;
 @property (nonatomic, strong) UIButton *shiftBtn;
 @property (nonatomic, strong) RbxKeyboardBridge *kbBridge;
@@ -541,7 +599,6 @@ static void rbx_send_wheel(int deltaY) {
 
     // Left: WASD Joystick + E/Q/Shift column
     self.joystick = [[RbxJoystickView alloc] initWithFrame:CGRectMake(0, 0, 108, 108)];
-    self.joystick.translatesAutoresizingMaskIntoConstraints = NO;
     [self.controlsContainer addSubview:self.joystick];
 
     UIButton *btnUp = [self makeBtn:@"E ↑" size:CGSizeMake(40, 32)];
@@ -555,15 +612,14 @@ static void rbx_send_wheel(int deltaY) {
     self.shiftBtn = [self makeBtn:@"Slow" size:CGSizeMake(40, 28)];
     [self.shiftBtn addTarget:self action:@selector(toggleShift) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *leftCol = [[UIStackView alloc] initWithArrangedSubviews:@[btnUp, btnDn, self.shiftBtn]];
-    leftCol.translatesAutoresizingMaskIntoConstraints = NO;
-    leftCol.axis = UILayoutConstraintAxisVertical;
-    leftCol.spacing = 6.0;
-    [self.controlsContainer addSubview:leftCol];
+    self.leftCol = [[UIStackView alloc] initWithArrangedSubviews:@[btnUp, btnDn, self.shiftBtn]];
+    self.leftCol.frame = CGRectMake(0, 0, 42, 104);
+    self.leftCol.axis = UILayoutConstraintAxisVertical;
+    self.leftCol.spacing = 6.0;
+    [self.controlsContainer addSubview:self.leftCol];
 
     // Right: Look/Orbit Pad + Pan toggle + Zoom +/-
     self.lookPad = [[RbxLookPadView alloc] initWithFrame:CGRectMake(0, 0, 112, 108)];
-    self.lookPad.translatesAutoresizingMaskIntoConstraints = NO;
     [self.controlsContainer addSubview:self.lookPad];
 
     self.panBtn = [self makeBtn:@"Pan" size:CGSizeMake(42, 30)];
@@ -577,11 +633,11 @@ static void rbx_send_wheel(int deltaY) {
     [btnZoomOut addTarget:self action:@selector(zoomOutDown) forControlEvents:UIControlEventTouchDown];
     [btnZoomOut addTarget:self action:@selector(zoomStop) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 
-    UIStackView *rightCol = [[UIStackView alloc] initWithArrangedSubviews:@[self.panBtn, btnZoomIn, btnZoomOut]];
-    rightCol.translatesAutoresizingMaskIntoConstraints = NO;
-    rightCol.axis = UILayoutConstraintAxisVertical;
-    rightCol.spacing = 6.0;
-    [self.controlsContainer addSubview:rightCol];
+    self.rightCol = [[UIStackView alloc] initWithArrangedSubviews:@[self.panBtn, btnZoomIn, btnZoomOut]];
+    self.rightCol.frame = CGRectMake(0, 0, 44, 106);
+    self.rightCol.axis = UILayoutConstraintAxisVertical;
+    self.rightCol.spacing = 6.0;
+    [self.controlsContainer addSubview:self.rightCol];
 
     // Bottom-center quick action bar
     UIButton *bSel = [self makeBtn:@"Sel" size:CGSizeMake(36, 30)];
@@ -604,44 +660,63 @@ static void rbx_send_wheel(int deltaY) {
     UIButton *bKB = [self makeBtn:@"KB" size:CGSizeMake(32, 30)];
     [bKB addTarget:self action:@selector(toggleKeyboard) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[bSel, bMov, bScl, bRot, bFoc, bDel, bUndo, bJump, bKB]];
-    bar.translatesAutoresizingMaskIntoConstraints = NO;
-    bar.axis = UILayoutConstraintAxisHorizontal;
-    bar.spacing = 4.0;
-    [self.controlsContainer addSubview:bar];
+    self.actionBar = [[UIStackView alloc] initWithArrangedSubviews:@[bSel, bMov, bScl, bRot, bFoc, bDel, bUndo, bJump, bKB]];
+    self.actionBar.frame = CGRectMake(0, 0, 356, 32);
+    self.actionBar.axis = UILayoutConstraintAxisHorizontal;
+    self.actionBar.spacing = 4.0;
+    [self.controlsContainer addSubview:self.actionBar];
 
-    [NSLayoutConstraint activateConstraints:@[
-        [self.joystick.leadingAnchor constraintEqualToAnchor:self.controlsContainer.leadingAnchor constant:12.0],
-        [self.joystick.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12.0],
-        [self.joystick.widthAnchor constraintEqualToConstant:108.0],
-        [self.joystick.heightAnchor constraintEqualToConstant:108.0],
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    CGFloat alpha = [ud objectForKey:kPrefControlsOpacity] ? [ud doubleForKey:kPrefControlsOpacity] : 1.0;
+    if (alpha < 0.25) alpha = 0.25;
+    if (alpha > 1.0) alpha = 1.0;
+    self.controlsContainer.alpha = alpha;
+}
 
-        [leftCol.leadingAnchor constraintEqualToAnchor:self.joystick.trailingAnchor constant:8.0],
-        [leftCol.bottomAnchor constraintEqualToAnchor:self.joystick.bottomAnchor],
+- (void)applyLayoutForView:(UIView *)v key:(NSString *)key inBounds:(CGRect)area saved:(NSDictionary *)saved allowHide:(BOOL)allowHide {
+    const RbxCtrlDef *def = rbx_ctrl_def(key);
+    if (!v || !def || area.size.width < 10.0 || area.size.height < 10.0) return;
+    NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[key] : nil;
+    CGFloat nx = ([entry isKindOfClass:[NSDictionary class]] && entry[@"x"]) ? [entry[@"x"] doubleValue] : def->defX;
+    CGFloat ny = ([entry isKindOfClass:[NSDictionary class]] && entry[@"y"]) ? [entry[@"y"] doubleValue] : def->defY;
+    CGFloat sc = ([entry isKindOfClass:[NSDictionary class]] && entry[@"s"]) ? [entry[@"s"] doubleValue] : 1.0;
+    BOOL hidden = (allowHide && [entry isKindOfClass:[NSDictionary class]] && entry[@"h"]) ? [entry[@"h"] boolValue] : NO;
+    if (sc < 0.55) sc = 0.55;
+    if (sc > 1.65) sc = 1.65;
 
-        [self.lookPad.trailingAnchor constraintEqualToAnchor:self.controlsContainer.trailingAnchor constant:-12.0],
-        [self.lookPad.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-12.0],
-        [self.lookPad.widthAnchor constraintEqualToConstant:112.0],
-        [self.lookPad.heightAnchor constraintEqualToConstant:108.0],
+    v.hidden = hidden;
+    v.transform = CGAffineTransformIdentity;
+    v.bounds = CGRectMake(0, 0, def->w, def->h);
+    v.transform = CGAffineTransformMakeScale(sc, sc);
 
-        [rightCol.trailingAnchor constraintEqualToAnchor:self.lookPad.leadingAnchor constant:-8.0],
-        [rightCol.bottomAnchor constraintEqualToAnchor:self.lookPad.bottomAnchor],
-
-        [bar.centerXAnchor constraintEqualToAnchor:self.controlsContainer.centerXAnchor],
-        [bar.bottomAnchor constraintEqualToAnchor:self.controlsContainer.bottomAnchor constant:-10.0],
-    ]];
+    CGFloat halfW = def->w * sc * 0.5;
+    CGFloat halfH = def->h * sc * 0.5;
+    CGFloat cx = area.origin.x + nx * area.size.width;
+    CGFloat cy = area.origin.y + ny * area.size.height;
+    CGFloat minX = area.origin.x + halfW + 4.0;
+    CGFloat maxX = area.origin.x + area.size.width - halfW - 4.0;
+    CGFloat minY = area.origin.y + halfH + 4.0;
+    CGFloat maxY = area.origin.y + area.size.height - halfH - 4.0;
+    if (minX <= maxX) cx = MAX(minX, MIN(maxX, cx));
+    else cx = CGRectGetMidX(area);
+    if (minY <= maxY) cy = MAX(minY, MIN(maxY, cy));
+    else cy = CGRectGetMidY(area);
+    v.center = CGPointMake(cx, cy);
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Keep draggable pill within screen bounds on rotation
-    CGRect b = self.view.bounds;
-    CGRect f = self.togglePill.frame;
-    if (f.origin.x > b.size.width - f.size.width - 6) f.origin.x = b.size.width - f.size.width - 12;
-    if (f.origin.x < 6) f.origin.x = 6;
-    if (f.origin.y > b.size.height - f.size.height - 6) f.origin.y = b.size.height - f.size.height - 12;
-    if (f.origin.y < 6) f.origin.y = 6;
-    self.togglePill.frame = f;
+    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefControlsLayout];
+    CGRect cb = self.controlsContainer.bounds;
+    [self applyLayoutForView:self.joystick  key:@"joystick"  inBounds:cb saved:saved allowHide:YES];
+    [self applyLayoutForView:self.leftCol   key:@"leftCol"   inBounds:cb saved:saved allowHide:YES];
+    [self applyLayoutForView:self.lookPad   key:@"lookPad"   inBounds:cb saved:saved allowHide:YES];
+    [self applyLayoutForView:self.rightCol  key:@"rightCol"  inBounds:cb saved:saved allowHide:YES];
+    [self applyLayoutForView:self.actionBar key:@"actionBar" inBounds:cb saved:saved allowHide:YES];
+
+    CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (safeRect.size.width < 10.0) safeRect = self.view.bounds;
+    [self applyLayoutForView:self.togglePill key:@"togglePill" inBounds:safeRect saved:saved allowHide:NO];
 }
 
 - (void)dragPill:(UIPanGestureRecognizer *)g {
@@ -650,6 +725,21 @@ static void rbx_send_wheel(int deltaY) {
     c.x += t.x; c.y += t.y;
     self.togglePill.center = c;
     [g setTranslation:CGPointZero inView:self.view];
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
+        if (safeRect.size.width > 10.0 && safeRect.size.height > 10.0) {
+            CGFloat nx = MAX(0.0, MIN(1.0, (c.x - safeRect.origin.x) / safeRect.size.width));
+            CGFloat ny = MAX(0.0, MIN(1.0, (c.y - safeRect.origin.y) / safeRect.size.height));
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+            NSMutableDictionary *entry = [layout[@"togglePill"] isKindOfClass:[NSDictionary class]]
+                ? [layout[@"togglePill"] mutableCopy] : [NSMutableDictionary dictionary];
+            entry[@"x"] = @(nx);
+            entry[@"y"] = @(ny);
+            layout[@"togglePill"] = entry;
+            [ud setObject:layout forKey:kPrefControlsLayout];
+        }
+    }
 }
 
 - (void)toggleControls {
@@ -837,11 +927,33 @@ extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_contro
                         sz.width(), sz.height(), w->metaObject()->className(), nm.constData());
             }
             fflush(stderr);
-            QWindow *target = top ? top : vp;
-            if (target) {
-                rbx_send_key_to(target, Qt::Key_F5, true);
-                rbx_send_key_to(target, Qt::Key_F5, false);
+            fprintf(stderr, "autotest: testing Look RightButton press+drag+release on vp=%p\n", (void *)vp);
+            fflush(stderr);
+            if (vp) {
+                QPointer<QWindow> qvp(vp);
+                QPointF p0(vp->width() * 0.5, vp->height() * 0.5);
+                rbx_send_mouse(vp, QEvent::MouseButtonPress, p0, Qt::RightButton, Qt::RightButton);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (QWindow *w = qvp.data()) {
+                        rbx_send_mouse(w, QEvent::MouseMove, QPointF(p0.x() + 24.0, p0.y() + 10.0), Qt::NoButton, Qt::RightButton);
+                    }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (QWindow *w = qvp.data()) {
+                        rbx_send_mouse(w, QEvent::MouseButtonRelease, QPointF(p0.x() + 24.0, p0.y() + 10.0), Qt::RightButton, Qt::NoButton);
+                    }
+                    fprintf(stderr, "autotest: Look press+drag+release completed\n");
+                    fflush(stderr);
+                });
             }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                QWindow *target = rbx_find_top_window();
+                if (!target) target = rbx_find_viewport_window();
+                if (target) {
+                    rbx_send_key_to(target, Qt::Key_F5, true);
+                    rbx_send_key_to(target, Qt::Key_F5, false);
+                }
+            });
         });
     }
 

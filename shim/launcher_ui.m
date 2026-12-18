@@ -10,6 +10,453 @@ extern void rbx_launcher_log(const char *fmt, ...);
 
 static NSString *const kPrefScale = @"RbxPortUIScale";
 static NSString *const kPrefMobileControls = @"RbxPortMobileControls";
+static NSString *const kPrefControlsLayout = @"RbxPortControlsLayoutV1";
+static NSString *const kPrefControlsOpacity = @"RbxPortControlsOpacity";
+
+typedef struct {
+    const char *key;
+    const char *label;
+    CGFloat w, h;
+    CGFloat defX, defY;
+    BOOL allowHide;
+} RbxLayoutCtrlDef;
+
+static const RbxLayoutCtrlDef kLayoutDefs[] = {
+    { "joystick",   "WASD Joystick", 108.0, 108.0, 0.09, 0.80, YES },
+    { "leftCol",    "E / Q / Slow",   42.0, 104.0, 0.21, 0.80, YES },
+    { "lookPad",    "Look Pad",      112.0, 108.0, 0.91, 0.80, YES },
+    { "rightCol",   "Pan & Zoom",     44.0, 106.0, 0.79, 0.80, YES },
+    { "actionBar",  "Action Bar",    356.0,  32.0, 0.50, 0.93, YES },
+    { "togglePill", "Controls Pill",  74.0,  28.0, 0.93, 0.06, NO  },
+};
+static const NSUInteger kLayoutDefCount = sizeof(kLayoutDefs) / sizeof(kLayoutDefs[0]);
+
+@interface RbxLayoutItemView : UIView
+@property (nonatomic, copy) NSString *ctrlKey;
+@property (nonatomic, assign) NSUInteger defIndex;
+@property (nonatomic, assign) CGFloat normX;
+@property (nonatomic, assign) CGFloat normY;
+@property (nonatomic, assign) CGFloat itemScale;
+@property (nonatomic, assign) BOOL itemHidden;
+@property (nonatomic, assign) BOOL itemSelected;
+@end
+
+@implementation RbxLayoutItemView
+@end
+
+@interface RbxLayoutEditorVC : UIViewController
+@property (nonatomic, strong) UIView *canvasView;
+@property (nonatomic, strong) UIView *toolbarCard;
+@property (nonatomic, strong) UILabel *selectedLabel;
+@property (nonatomic, strong) UIButton *hideBtn;
+@property (nonatomic, strong) UISlider *sizeSlider;
+@property (nonatomic, strong) UILabel *sizeValLabel;
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) UILabel *opacityValLabel;
+@property (nonatomic, strong) NSMutableArray<RbxLayoutItemView *> *items;
+@property (nonatomic, weak) RbxLayoutItemView *selectedItem;
+@property (nonatomic, assign) CGFloat overlayOpacity;
+@end
+
+@implementation RbxLayoutEditorVC
+
+- (UIView *)makeMiniBtn:(NSString *)title frame:(CGRect)frame {
+    UILabel *l = [[UILabel alloc] initWithFrame:frame];
+    l.text = title;
+    l.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
+    l.textColor = [UIColor whiteColor];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.75];
+    l.layer.cornerRadius = 7.0;
+    l.layer.masksToBounds = YES;
+    l.layer.borderWidth = 1.0;
+    l.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    return l;
+}
+
+- (RbxLayoutItemView *)buildPreviewForIndex:(NSUInteger)idx {
+    const RbxLayoutCtrlDef *d = &kLayoutDefs[idx];
+    RbxLayoutItemView *v = [[RbxLayoutItemView alloc] initWithFrame:CGRectMake(0, 0, d->w, d->h)];
+    v.ctrlKey = [NSString stringWithUTF8String:d->key];
+    v.defIndex = idx;
+    v.layer.masksToBounds = YES;
+
+    if (strcmp(d->key, "joystick") == 0) {
+        v.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.65];
+        v.layer.cornerRadius = d->w * 0.5;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:v.bounds];
+        lbl.text = @"WASD";
+        lbl.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
+        lbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.45];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        [v addSubview:lbl];
+        UIView *knob = [[UIView alloc] initWithFrame:CGRectMake((d->w - 44.0) * 0.5, (d->h - 44.0) * 0.5, 44.0, 44.0)];
+        knob.backgroundColor = [UIColor colorWithRed:0.25 green:0.58 blue:1.0 alpha:0.78];
+        knob.layer.cornerRadius = 22.0;
+        knob.layer.borderWidth = 1.5;
+        knob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.65].CGColor;
+        [v addSubview:knob];
+    } else if (strcmp(d->key, "leftCol") == 0) {
+        v.backgroundColor = [UIColor clearColor];
+        v.layer.cornerRadius = 9.0;
+        [v addSubview:[self makeMiniBtn:@"E ↑"  frame:CGRectMake(1, 0, 40, 32)]];
+        [v addSubview:[self makeMiniBtn:@"Q ↓"  frame:CGRectMake(1, 38, 40, 32)]];
+        [v addSubview:[self makeMiniBtn:@"Slow" frame:CGRectMake(1, 76, 40, 28)]];
+    } else if (strcmp(d->key, "lookPad") == 0) {
+        v.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.65];
+        v.layer.cornerRadius = 18.0;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:v.bounds];
+        lbl.text = @"LOOK\n(Drag)";
+        lbl.numberOfLines = 2;
+        lbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+        lbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        [v addSubview:lbl];
+    } else if (strcmp(d->key, "rightCol") == 0) {
+        v.backgroundColor = [UIColor clearColor];
+        v.layer.cornerRadius = 9.0;
+        [v addSubview:[self makeMiniBtn:@"Pan" frame:CGRectMake(1, 0, 42, 30)]];
+        [v addSubview:[self makeMiniBtn:@"+"   frame:CGRectMake(1, 36, 42, 32)]];
+        [v addSubview:[self makeMiniBtn:@"−"   frame:CGRectMake(1, 74, 42, 32)]];
+    } else if (strcmp(d->key, "actionBar") == 0) {
+        v.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.70];
+        v.layer.cornerRadius = 9.0;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:v.bounds];
+        lbl.text = @"Sel  Mov  Scl  Rot  F  Del  Undo  Jump  KB";
+        lbl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
+        lbl.textColor = [UIColor whiteColor];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        [v addSubview:lbl];
+    } else {
+        v.backgroundColor = [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:0.85];
+        v.layer.cornerRadius = 14.0;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:v.bounds];
+        lbl.text = @"Controls";
+        lbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+        lbl.textColor = [UIColor whiteColor];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        [v addSubview:lbl];
+    }
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(itemTapped:)];
+    [v addGestureRecognizer:tap];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(itemDragged:)];
+    [v addGestureRecognizer:pan];
+    return v;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.08 alpha:1.0];
+
+    self.canvasView = [[UIView alloc] init];
+    self.canvasView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.canvasView.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.13 alpha:1.0];
+    self.canvasView.layer.borderWidth = 1.0;
+    self.canvasView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    [self.view addSubview:self.canvasView];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.canvasView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [self.canvasView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [self.canvasView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [self.canvasView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+    ]];
+
+    UILabel *bgHint = [[UILabel alloc] init];
+    bgHint.translatesAutoresizingMaskIntoConstraints = NO;
+    bgHint.text = @"3D Viewport Preview\nDrag controls to move • Tap to resize or hide";
+    bgHint.numberOfLines = 2;
+    bgHint.textAlignment = NSTextAlignmentCenter;
+    bgHint.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    bgHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.24];
+    [self.canvasView addSubview:bgHint];
+    [NSLayoutConstraint activateConstraints:@[
+        [bgHint.centerXAnchor constraintEqualToAnchor:self.canvasView.centerXAnchor],
+        [bgHint.centerYAnchor constraintEqualToAnchor:self.canvasView.centerYAnchor],
+    ]];
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSDictionary *saved = [ud dictionaryForKey:kPrefControlsLayout];
+    self.overlayOpacity = [ud objectForKey:kPrefControlsOpacity] ? [ud doubleForKey:kPrefControlsOpacity] : 1.0;
+    if (self.overlayOpacity < 0.30) self.overlayOpacity = 0.30;
+    if (self.overlayOpacity > 1.0) self.overlayOpacity = 1.0;
+
+    self.items = [NSMutableArray array];
+    for (NSUInteger i = 0; i < kLayoutDefCount; i++) {
+        const RbxLayoutCtrlDef *d = &kLayoutDefs[i];
+        RbxLayoutItemView *v = [self buildPreviewForIndex:i];
+        NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[v.ctrlKey] : nil;
+        v.normX = ([entry isKindOfClass:[NSDictionary class]] && entry[@"x"]) ? [entry[@"x"] doubleValue] : d->defX;
+        v.normY = ([entry isKindOfClass:[NSDictionary class]] && entry[@"y"]) ? [entry[@"y"] doubleValue] : d->defY;
+        v.itemScale = ([entry isKindOfClass:[NSDictionary class]] && entry[@"s"]) ? [entry[@"s"] doubleValue] : 1.0;
+        if (v.itemScale < 0.55) v.itemScale = 0.55;
+        if (v.itemScale > 1.60) v.itemScale = 1.60;
+        v.itemHidden = (d->allowHide && [entry isKindOfClass:[NSDictionary class]] && entry[@"h"]) ? [entry[@"h"] boolValue] : NO;
+        [self.canvasView addSubview:v];
+        [self.items addObject:v];
+    }
+
+    // Compact floating top inspector bar
+    self.toolbarCard = [[UIView alloc] init];
+    self.toolbarCard.translatesAutoresizingMaskIntoConstraints = NO;
+    self.toolbarCard.backgroundColor = [UIColor colorWithRed:0.10 green:0.11 blue:0.15 alpha:0.94];
+    self.toolbarCard.layer.cornerRadius = 14.0;
+    self.toolbarCard.layer.borderWidth = 1.0;
+    self.toolbarCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
+    [self.view addSubview:self.toolbarCard];
+
+    UIStackView *tbStack = [[UIStackView alloc] init];
+    tbStack.translatesAutoresizingMaskIntoConstraints = NO;
+    tbStack.axis = UILayoutConstraintAxisVertical;
+    tbStack.spacing = 6.0;
+    [self.toolbarCard addSubview:tbStack];
+
+    // Row 1: Selected name + Hide + Reset + Cancel + Save
+    UIStackView *row1 = [[UIStackView alloc] init];
+    row1.axis = UILayoutConstraintAxisHorizontal;
+    row1.spacing = 6.0;
+    row1.alignment = UIStackViewAlignmentCenter;
+
+    self.selectedLabel = [[UILabel alloc] init];
+    self.selectedLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightBold];
+    self.selectedLabel.textColor = [UIColor whiteColor];
+    [self.selectedLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.hideBtn = [self makeBarBtn:@"Hide" bg:[UIColor colorWithWhite:1.0 alpha:0.12]];
+    [self.hideBtn addTarget:self action:@selector(toggleHideSelected) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *resetBtn = [self makeBarBtn:@"Reset" bg:[UIColor colorWithWhite:1.0 alpha:0.12]];
+    [resetBtn addTarget:self action:@selector(resetLayoutTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *cancelBtn = [self makeBarBtn:@"Cancel" bg:[UIColor colorWithWhite:1.0 alpha:0.12]];
+    [cancelBtn addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *saveBtn = [self makeBarBtn:@"Save" bg:[UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0]];
+    [saveBtn addTarget:self action:@selector(saveTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    [row1 addArrangedSubview:self.selectedLabel];
+    [row1 addArrangedSubview:self.hideBtn];
+    [row1 addArrangedSubview:resetBtn];
+    [row1 addArrangedSubview:cancelBtn];
+    [row1 addArrangedSubview:saveBtn];
+    [tbStack addArrangedSubview:row1];
+
+    // Row 2: Size slider + Opacity slider
+    UIStackView *row2 = [[UIStackView alloc] init];
+    row2.axis = UILayoutConstraintAxisHorizontal;
+    row2.spacing = 8.0;
+    row2.alignment = UIStackViewAlignmentCenter;
+
+    self.sizeValLabel = [[UILabel alloc] init];
+    self.sizeValLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    self.sizeValLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+    [self.sizeValLabel.widthAnchor constraintEqualToConstant:68.0].active = YES;
+
+    self.sizeSlider = [[UISlider alloc] init];
+    self.sizeSlider.minimumValue = 0.55f;
+    self.sizeSlider.maximumValue = 1.60f;
+    self.sizeSlider.minimumTrackTintColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0];
+    [self.sizeSlider addTarget:self action:@selector(sizeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+
+    self.opacityValLabel = [[UILabel alloc] init];
+    self.opacityValLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    self.opacityValLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+    [self.opacityValLabel.widthAnchor constraintEqualToConstant:74.0].active = YES;
+
+    self.opacitySlider = [[UISlider alloc] init];
+    self.opacitySlider.minimumValue = 0.30f;
+    self.opacitySlider.maximumValue = 1.00f;
+    self.opacitySlider.value = (float)self.overlayOpacity;
+    self.opacitySlider.minimumTrackTintColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0];
+    [self.opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [row2 addArrangedSubview:self.sizeValLabel];
+    [row2 addArrangedSubview:self.sizeSlider];
+    [row2 addArrangedSubview:self.opacityValLabel];
+    [row2 addArrangedSubview:self.opacitySlider];
+    [tbStack addArrangedSubview:row2];
+
+    NSLayoutConstraint *tbW = [self.toolbarCard.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-24.0];
+    tbW.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.toolbarCard.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+        [self.toolbarCard.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        tbW,
+        [self.toolbarCard.widthAnchor constraintLessThanOrEqualToConstant:560.0],
+
+        [tbStack.topAnchor constraintEqualToAnchor:self.toolbarCard.topAnchor constant:8.0],
+        [tbStack.bottomAnchor constraintEqualToAnchor:self.toolbarCard.bottomAnchor constant:-8.0],
+        [tbStack.leadingAnchor constraintEqualToAnchor:self.toolbarCard.leadingAnchor constant:12.0],
+        [tbStack.trailingAnchor constraintEqualToAnchor:self.toolbarCard.trailingAnchor constant:-12.0],
+    ]];
+
+    if (self.items.count > 0) [self selectItem:self.items[0]];
+    [self updateOpacityUI];
+}
+
+- (UIButton *)makeBarBtn:(NSString *)title bg:(UIColor *)bg {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 7.0;
+    b.contentEdgeInsets = UIEdgeInsetsMake(5, 9, 5, 9);
+    return b;
+}
+
+- (void)applyVisualsForItem:(RbxLayoutItemView *)v {
+    const RbxLayoutCtrlDef *d = &kLayoutDefs[v.defIndex];
+    CGRect area = self.canvasView.bounds;
+    if (area.size.width < 10.0 || area.size.height < 10.0) return;
+
+    v.transform = CGAffineTransformIdentity;
+    v.bounds = CGRectMake(0, 0, d->w, d->h);
+    v.transform = CGAffineTransformMakeScale(v.itemScale, v.itemScale);
+
+    CGFloat halfW = d->w * v.itemScale * 0.5;
+    CGFloat halfH = d->h * v.itemScale * 0.5;
+    CGFloat cx = v.normX * area.size.width;
+    CGFloat cy = v.normY * area.size.height;
+    CGFloat minX = halfW + 4.0, maxX = area.size.width - halfW - 4.0;
+    CGFloat minY = halfH + 4.0, maxY = area.size.height - halfH - 4.0;
+    if (minX <= maxX) cx = MAX(minX, MIN(maxX, cx));
+    else cx = area.size.width * 0.5;
+    if (minY <= maxY) cy = MAX(minY, MIN(maxY, cy));
+    else cy = area.size.height * 0.5;
+    v.center = CGPointMake(cx, cy);
+
+    v.alpha = v.itemHidden ? 0.22 : (strcmp(d->key, "togglePill") == 0 ? 1.0 : self.overlayOpacity);
+    if (v.itemSelected) {
+        v.layer.borderWidth = 2.0;
+        v.layer.borderColor = [UIColor colorWithRed:0.25 green:0.65 blue:1.0 alpha:1.0].CGColor;
+    } else if (v.itemHidden) {
+        v.layer.borderWidth = 1.5;
+        v.layer.borderColor = [UIColor colorWithRed:1.0 green:0.35 blue:0.35 alpha:0.8].CGColor;
+    } else {
+        v.layer.borderWidth = 1.2;
+        v.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    for (RbxLayoutItemView *v in self.items) {
+        [self applyVisualsForItem:v];
+    }
+}
+
+- (void)selectItem:(RbxLayoutItemView *)item {
+    for (RbxLayoutItemView *v in self.items) {
+        v.itemSelected = (v == item);
+        [self applyVisualsForItem:v];
+    }
+    self.selectedItem = item;
+    if (!item) return;
+    [self.canvasView bringSubviewToFront:item];
+    const RbxLayoutCtrlDef *d = &kLayoutDefs[item.defIndex];
+    self.selectedLabel.text = [NSString stringWithUTF8String:d->label];
+    self.sizeSlider.value = (float)item.itemScale;
+    self.sizeValLabel.text = [NSString stringWithFormat:@"Size %d%%", (int)(item.itemScale * 100.0 + 0.5)];
+    self.hideBtn.enabled = d->allowHide;
+    self.hideBtn.alpha = d->allowHide ? 1.0 : 0.35;
+    [self.hideBtn setTitle:(item.itemHidden ? @"Show" : @"Hide") forState:UIControlStateNormal];
+    self.hideBtn.backgroundColor = item.itemHidden
+        ? [UIColor colorWithRed:0.85 green:0.28 blue:0.28 alpha:0.85]
+        : [UIColor colorWithWhite:1.0 alpha:0.12];
+}
+
+- (void)updateOpacityUI {
+    self.opacityValLabel.text = [NSString stringWithFormat:@"Alpha %d%%", (int)(self.overlayOpacity * 100.0 + 0.5)];
+    for (RbxLayoutItemView *v in self.items) {
+        [self applyVisualsForItem:v];
+    }
+}
+
+- (void)itemTapped:(UITapGestureRecognizer *)g {
+    RbxLayoutItemView *v = (RbxLayoutItemView *)g.view;
+    if ([v isKindOfClass:[RbxLayoutItemView class]]) [self selectItem:v];
+}
+
+- (void)itemDragged:(UIPanGestureRecognizer *)g {
+    RbxLayoutItemView *v = (RbxLayoutItemView *)g.view;
+    if (![v isKindOfClass:[RbxLayoutItemView class]]) return;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        [self selectItem:v];
+    }
+    CGPoint t = [g translationInView:self.canvasView];
+    [g setTranslation:CGPointZero inView:self.canvasView];
+    CGRect area = self.canvasView.bounds;
+    if (area.size.width < 10.0 || area.size.height < 10.0) return;
+    CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    v.normX = MAX(0.0, MIN(1.0, c.x / area.size.width));
+    v.normY = MAX(0.0, MIN(1.0, c.y / area.size.height));
+    [self applyVisualsForItem:v];
+}
+
+- (void)sizeSliderChanged:(UISlider *)s {
+    if (!self.selectedItem) return;
+    CGFloat val = round(s.value * 20.0) / 20.0;
+    self.selectedItem.itemScale = MAX(0.55, MIN(1.60, val));
+    self.sizeValLabel.text = [NSString stringWithFormat:@"Size %d%%", (int)(self.selectedItem.itemScale * 100.0 + 0.5)];
+    [self applyVisualsForItem:self.selectedItem];
+}
+
+- (void)opacitySliderChanged:(UISlider *)s {
+    self.overlayOpacity = MAX(0.30, MIN(1.00, round(s.value * 20.0) / 20.0));
+    [self updateOpacityUI];
+}
+
+- (void)toggleHideSelected {
+    if (!self.selectedItem) return;
+    const RbxLayoutCtrlDef *d = &kLayoutDefs[self.selectedItem.defIndex];
+    if (!d->allowHide) return;
+    self.selectedItem.itemHidden = !self.selectedItem.itemHidden;
+    [self selectItem:self.selectedItem];
+}
+
+- (void)resetLayoutTapped {
+    self.overlayOpacity = 1.0;
+    self.opacitySlider.value = 1.0f;
+    for (RbxLayoutItemView *v in self.items) {
+        const RbxLayoutCtrlDef *d = &kLayoutDefs[v.defIndex];
+        v.normX = d->defX;
+        v.normY = d->defY;
+        v.itemScale = 1.0;
+        v.itemHidden = NO;
+    }
+    [self updateOpacityUI];
+    if (self.selectedItem) [self selectItem:self.selectedItem];
+}
+
+- (void)cancelTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)saveTapped {
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    for (RbxLayoutItemView *v in self.items) {
+        dict[v.ctrlKey] = @{
+            @"x": @(v.normX),
+            @"y": @(v.normY),
+            @"s": @(v.itemScale),
+            @"h": @(v.itemHidden),
+        };
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:dict forKey:kPrefControlsLayout];
+    [ud setDouble:self.overlayOpacity forKey:kPrefControlsOpacity];
+    [ud synchronize];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return UIStatusBarStyleLightContent;
+}
+
+@end
 
 static UIWindow *g_launcher_win = nil;
 static BOOL g_launcher_started = NO;
@@ -35,6 +482,7 @@ static void apply_launch_env(double scale, BOOL mobileControls) {
 @property (nonatomic, strong) UISegmentedControl *presetControl;
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISwitch *controlsSwitch;
+@property (nonatomic, strong) UIButton *editLayoutBtn;
 @property (nonatomic, strong) UIButton *logCopyBtn;
 @property (nonatomic, strong) UIButton *launchBtn;
 @property (nonatomic, assign) double currentScale;
@@ -169,9 +617,25 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     self.controlsSwitch = [[UISwitch alloc] init];
     self.controlsSwitch.on = savedControls;
     self.controlsSwitch.onTintColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:1.0];
+    [self.controlsSwitch addTarget:self action:@selector(controlsSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     [ctrlRow addArrangedSubview:ctrlText];
     [ctrlRow addArrangedSubview:self.controlsSwitch];
     [stack addArrangedSubview:ctrlRow];
+
+    // Edit Controls Layout button
+    self.editLayoutBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.editLayoutBtn setTitle:@"Edit Controls Layout" forState:UIControlStateNormal];
+    [self.editLayoutBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.editLayoutBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    self.editLayoutBtn.backgroundColor = [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:0.25];
+    self.editLayoutBtn.layer.cornerRadius = 10.0;
+    self.editLayoutBtn.layer.borderWidth = 1.0;
+    self.editLayoutBtn.layer.borderColor = [UIColor colorWithRed:0.25 green:0.58 blue:1.0 alpha:0.55].CGColor;
+    [self.editLayoutBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.editLayoutBtn addTarget:self action:@selector(editLayoutTapped:) forControlEvents:UIControlEventTouchUpInside];
+    self.editLayoutBtn.enabled = savedControls;
+    self.editLayoutBtn.alpha = savedControls ? 1.0 : 0.45;
+    [stack addArrangedSubview:self.editLayoutBtn];
 
     // Utility buttons
     UIStackView *utilRow = [[UIStackView alloc] init];
@@ -280,11 +744,29 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     [self updateScaleUI];
 }
 
+- (void)controlsSwitchChanged:(UISwitch *)sw {
+    self.editLayoutBtn.enabled = sw.isOn;
+    self.editLayoutBtn.alpha = sw.isOn ? 1.0 : 0.45;
+}
+
+- (void)editLayoutTapped:(id)sender {
+    (void)sender;
+    RbxLayoutEditorVC *ed = [[RbxLayoutEditorVC alloc] init];
+    ed.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:ed animated:YES completion:nil];
+}
+
 - (void)resetTapped:(id)sender {
     (void)sender;
     self.currentScale = 0.75;
     self.scaleSlider.value = 0.75f;
     self.controlsSwitch.on = YES;
+    self.editLayoutBtn.enabled = YES;
+    self.editLayoutBtn.alpha = 1.0;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kPrefControlsLayout];
+    [ud removeObjectForKey:kPrefControlsOpacity];
+    [ud synchronize];
     [self updateScaleUI];
 }
 
