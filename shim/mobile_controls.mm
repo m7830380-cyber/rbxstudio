@@ -21,31 +21,62 @@
 
 // ---- Qt event injection helpers ----
 
-static QWindow *rbx_find_viewport_window(void) {
-    QWindow *bestChild = nullptr;
-    qint64 bestChildArea = 0;
-    QWindow *bestTop = nullptr;
-    qint64 bestTopArea = 0;
+static QWindow *rbx_find_top_window(void) {
+    QWindow *bestExposed = nullptr;
+    qint64 bestExposedArea = 0;
+    QWindow *bestAny = nullptr;
+    qint64 bestAnyArea = 0;
     const auto wins = QGuiApplication::allWindows();
     for (QWindow *w : wins) {
-        if (!w || !w->isVisible()) continue;
+        if (!w || !w->isVisible() || w->parent() != nullptr) continue;
         QSize sz = w->size();
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
         if (area < 10000) continue;
-        if (w->parent() != nullptr) {
-            if (area > bestChildArea) { bestChildArea = area; bestChild = w; }
-        } else {
-            if (area > bestTopArea) { bestTopArea = area; bestTop = w; }
+        if (w->isExposed() && area > bestExposedArea) {
+            bestExposedArea = area;
+            bestExposed = w;
+        }
+        if (area > bestAnyArea) {
+            bestAnyArea = area;
+            bestAny = w;
         }
     }
-    if (bestChild) return bestChild;
-    if (QWindow *fw = QGuiApplication::focusWindow()) return fw;
-    return bestTop;
+    return bestExposed ? bestExposed : bestAny;
 }
 
 static QWindow *rbx_find_key_window(void) {
-    if (QWindow *fw = QGuiApplication::focusWindow()) return fw;
-    return rbx_find_viewport_window();
+    if (QWindow *fw = QGuiApplication::focusWindow()) {
+        if (fw->isVisible()) return fw;
+    }
+    return rbx_find_top_window();
+}
+
+static QWindow *rbx_find_viewport_window(void) {
+    // Only pick a child QWindow if it is exposed AND explicitly looks like a 3D viewport
+    // (Studio creates ~90+ child QWindows for docks/ribbons/hidden tabs).
+    // Otherwise fall back to the top-level focus window so Qt hit-tests center-screen
+    // into the active 3D viewport widget.
+    QWindow *bestNamed = nullptr;
+    qint64 bestNamedArea = 0;
+    const auto wins = QGuiApplication::allWindows();
+    for (QWindow *w : wins) {
+        if (!w || !w->isVisible() || !w->isExposed() || w->parent() == nullptr) continue;
+        QSize sz = w->size();
+        qint64 area = (qint64)sz.width() * (qint64)sz.height();
+        if (area < 10000) continue;
+        QString name = w->objectName();
+        if (name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("Viewport"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("Render"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("Game"), Qt::CaseInsensitive)) {
+            if (area > bestNamedArea) {
+                bestNamedArea = area;
+                bestNamed = w;
+            }
+        }
+    }
+    if (bestNamed) return bestNamed;
+    return rbx_find_key_window();
 }
 
 static bool g_shift_held = false;
@@ -152,6 +183,8 @@ static QString rbx_default_key_text(int qtKey, Qt::KeyboardModifiers mods) {
     return QString();
 }
 
+static int g_ctrl_log_count = 0;
+
 static void rbx_send_key_to(QWindow *w, int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
     if (!w) return;
     if (g_shift_held && qtKey != Qt::Key_Shift) mods |= Qt::ShiftModifier;
@@ -159,18 +192,26 @@ static void rbx_send_key_to(QWindow *w, int qtKey, bool press, Qt::KeyboardModif
     quint32 vk = rbx_qt_to_macos_vk(qtKey);
     quint32 nmods = rbx_qt_to_macos_mods(mods);
     QString keyText = text.isEmpty() ? rbx_default_key_text(qtKey, mods) : text;
+    if (press && g_ctrl_log_count < 12) {
+        g_ctrl_log_count++;
+        QObject *fo = QGuiApplication::focusObject();
+        const char *foCls = (fo && fo->metaObject()) ? fo->metaObject()->className() : "null";
+        QByteArray wName = w->objectName().toUtf8();
+        fprintf(stderr, "mobile_ctrl: key=0x%x vk=0x%x mods=0x%x win=%p(%s) focus=%s\n",
+                qtKey, vk, nmods, (void *)w, wName.constData(), foCls);
+        fflush(stderr);
+    }
     QCoreApplication::postEvent(w, new QKeyEvent(t, qtKey, mods, vk, vk, nmods, keyText));
 }
 
-static void rbx_send_key(int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString(), bool preferViewport = false) {
-    QWindow *w = preferViewport ? rbx_find_viewport_window() : rbx_find_key_window();
-    if (!w) w = preferViewport ? rbx_find_key_window() : rbx_find_viewport_window();
+static void rbx_send_key(int qtKey, bool press, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
+    QWindow *w = rbx_find_key_window();
     rbx_send_key_to(w, qtKey, press, mods, text);
 }
 
-static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString(), bool preferViewport = false) {
-    rbx_send_key(qtKey, true, mods, text, preferViewport);
-    rbx_send_key(qtKey, false, mods, text, preferViewport);
+static void rbx_tap_key(int qtKey, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = QString()) {
+    rbx_send_key(qtKey, true, mods, text);
+    rbx_send_key(qtKey, false, mods, text);
 }
 
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
@@ -229,7 +270,7 @@ static void rbx_send_wheel(int deltaY) {
 - (void)setKey:(int)qtKey held:(BOOL)want state:(BOOL *)cur {
     if (*cur == want) return;
     *cur = want;
-    rbx_send_key(qtKey, want, Qt::NoModifier, QString(), true);
+    rbx_send_key(qtKey, want);
 }
 
 - (void)updateWithPoint:(CGPoint)pt {
@@ -617,17 +658,17 @@ static void rbx_send_wheel(int deltaY) {
     [self.togglePill setTitle:(self.expanded ? @"Controls" : @"Show Pad") forState:UIControlStateNormal];
 }
 
-- (void)keyEDown { rbx_send_key(Qt::Key_E, true, Qt::NoModifier, QString(), true); }
-- (void)keyEUp   { rbx_send_key(Qt::Key_E, false, Qt::NoModifier, QString(), true); }
-- (void)keyQDown { rbx_send_key(Qt::Key_Q, true, Qt::NoModifier, QString(), true); }
-- (void)keyQUp   { rbx_send_key(Qt::Key_Q, false, Qt::NoModifier, QString(), true); }
-- (void)keySpaceDown { rbx_send_key(Qt::Key_Space, true, Qt::NoModifier, QStringLiteral(" "), true); }
-- (void)keySpaceUp   { rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" "), true); }
+- (void)keyEDown { rbx_send_key(Qt::Key_E, true); }
+- (void)keyEUp   { rbx_send_key(Qt::Key_E, false); }
+- (void)keyQDown { rbx_send_key(Qt::Key_Q, true); }
+- (void)keyQUp   { rbx_send_key(Qt::Key_Q, false); }
+- (void)keySpaceDown { rbx_send_key(Qt::Key_Space, true, Qt::NoModifier, QStringLiteral(" ")); }
+- (void)keySpaceUp   { rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); }
 
 - (void)toggleShift {
     self.shiftHeld = !self.shiftHeld;
     g_shift_held = self.shiftHeld;
-    rbx_send_key(Qt::Key_Shift, self.shiftHeld, Qt::NoModifier, QString(), true);
+    rbx_send_key(Qt::Key_Shift, self.shiftHeld);
     self.shiftBtn.backgroundColor = self.shiftHeld
         ? [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:0.85]
         : [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.62];
@@ -664,7 +705,7 @@ static void rbx_send_wheel(int deltaY) {
 - (void)toolMov  { rbx_tap_key(Qt::Key_2, Qt::ControlModifier); }
 - (void)toolScl  { rbx_tap_key(Qt::Key_3, Qt::ControlModifier); }
 - (void)toolRot  { rbx_tap_key(Qt::Key_4, Qt::ControlModifier); }
-- (void)actFocus { rbx_tap_key(Qt::Key_F, Qt::NoModifier, QString(), true); }
+- (void)actFocus { rbx_tap_key(Qt::Key_F); }
 - (void)actDelete { rbx_tap_key(Qt::Key_Backspace); }
 - (void)actUndo  { rbx_tap_key(Qt::Key_Z, Qt::ControlModifier); }
 
@@ -779,16 +820,22 @@ extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_contro
         int delayS = atoi(autoPlay);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayS * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             const auto wins = QGuiApplication::allWindows();
-            QWindow *top = nullptr;
-            qint64 topArea = 0;
-            for (QWindow *w : wins) {
-                if (!w || !w->isVisible() || w->parent() != nullptr) continue;
-                qint64 area = (qint64)w->width() * (qint64)w->height();
-                if (area > topArea) { topArea = area; top = w; }
-            }
+            QWindow *top = rbx_find_top_window();
             QWindow *vp = rbx_find_viewport_window();
-            fprintf(stderr, "autotest: triggering F5 Play Solo (allWindows=%d top=%p vp=%p)\n",
-                    (int)wins.size(), (void *)top, (void *)vp);
+            QWindow *fw = QGuiApplication::focusWindow();
+            QObject *fo = QGuiApplication::focusObject();
+            fprintf(stderr, "autotest: triggering F5 Play Solo (allWindows=%d top=%p vp=%p fw=%p fo=%s)\n",
+                    (int)wins.size(), (void *)top, (void *)vp, (void *)fw,
+                    (fo && fo->metaObject()) ? fo->metaObject()->className() : "null");
+            for (QWindow *w : wins) {
+                if (!w || !w->isVisible()) continue;
+                QSize sz = w->size();
+                if ((qint64)sz.width() * (qint64)sz.height() < 10000) continue;
+                QByteArray nm = w->objectName().toUtf8();
+                fprintf(stderr, "autotest:   win=%p parent=%p exposed=%d %dx%d cls=%s name=%s\n",
+                        (void *)w, (void *)w->parent(), w->isExposed() ? 1 : 0,
+                        sz.width(), sz.height(), w->metaObject()->className(), nm.constData());
+            }
             fflush(stderr);
             QWindow *target = top ? top : vp;
             if (target) {
