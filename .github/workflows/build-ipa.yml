@@ -31,6 +31,15 @@ on:
         description: "Extra environment for the simulator run (KEY=VALUE KEY2=VALUE2)"
         required: false
         default: ""
+      runner:
+        description: "GitHub Actions macOS runner (macos-15-intel builds fast; macos-15/macos-14 also run simtest)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-14
+          - macos-15
 
 permissions:
   contents: write          # builds are published as releases
@@ -41,7 +50,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15          # Apple silicon, Xcode with the iPhoneOS SDK
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 240       # the first Qt-for-iOS build takes most of this; later runs hit the cache
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +95,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/qt-ios
-          key: qt-ios-${{ steps.qtprobe.outputs.version }}-${{ steps.qtprobe.outputs.key }}-${{ hashFiles('tools/build_qt_ios.sh', 'tools/qt_ios_nogl.py') }}
+          key: qt-ios-${{ runner.arch }}-${{ steps.qtprobe.outputs.version }}-${{ steps.qtprobe.outputs.key }}-${{ hashFiles('tools/build_qt_ios.sh', 'tools/qt_ios_nogl.py') }}
 
       - name: Build Qt for iOS
         if: ${{ !inputs.headless && steps.qtcache.outputs.cache-hit != 'true' }}
@@ -134,7 +143,7 @@ jobs:
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
 
       - name: Simulator test
-        if: ${{ inputs.simtest }}
+        if: ${{ inputs.simtest && runner.arch == 'ARM64' }}
         continue-on-error: true
         timeout-minutes: 30
         env:
