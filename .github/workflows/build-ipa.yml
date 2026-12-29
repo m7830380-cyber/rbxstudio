@@ -56,7 +56,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install ldid
-        run: brew install ldid
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew unlink openssl@1.1 2>/dev/null || true
+            brew install ldid || true
+            brew link --overwrite openssl@3 libplist ldid 2>/dev/null || true
+          fi
+          command -v ldid
 
       - name: Resolve Studio version
         id: ver

@@ -726,6 +726,7 @@ def cmd_shims(a):
               "-framework", "Metal",
               "-framework", "CoreGraphics",
               "-framework", "QuartzCore",
+              "-framework", "UniformTypeIdentifiers",
               "-I", sdir / "src", sdir / "src" / "shim_common.m", sdir / "src" / "RbxShimCore.m",
               cxx_obj, "-lc++", "-o", core / "RbxShimCore"])
     (core / "Info.plist").write_bytes(framework_plist("RbxShimCore"))
@@ -1261,6 +1262,7 @@ def cmd_uikit(a):
     info["mimalloc"] = [os.path.relpath(f, app) for f in mimalloc]
     run(["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{IOS_MIN}", "-isysroot", sdk,
          "-fobjc-arc", "-O1", "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics",
+         "-framework", "UniformTypeIdentifiers",
          "-Wl,-rpath,@executable_path/Frameworks",
          "-Wl,-rpath,@executable_path", REPO / "shim" / "launcher.m", REPO / "shim" / "launcher_ui.m",
          # Linked (not dlopened) so RbxShimCore loads at launch: dyld only honours __interpose

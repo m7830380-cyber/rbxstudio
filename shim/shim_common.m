@@ -2291,3 +2291,184 @@ static bool shim_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error)
 SHIM_INTERPOSE(shim_getaddrinfo, getaddrinfo)
 SHIM_INTERPOSE(shim_connect, connect)
 SHIM_INTERPOSE(shim_SecTrustEvaluateWithError, SecTrustEvaluateWithError)
+
+// ---- NSOpenPanel -> UIDocumentPickerViewController (for in-Studio file open/import) ----
+@interface RbxOpenPanelDelegate : NSObject
+@property (nonatomic, copy) NSArray<NSURL *> *pickedURLs;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, copy) void (^onDone)(NSArray<NSURL *> *urls, BOOL cancelled);
+@end
+
+@implementation RbxOpenPanelDelegate
+- (void)handleURLs:(NSArray<NSURL *> *)urls {
+    NSMutableArray<NSURL *> *out = [NSMutableArray array];
+    NSArray<NSURL *> *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+    NSURL *docsDir = docs.firstObject ?: [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] isDirectory:YES];
+    NSURL *impDir = [docsDir URLByAppendingPathComponent:@"ImportedPlaces" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:impDir withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSURL *src in urls) {
+        BOOL accessing = [src startAccessingSecurityScopedResource];
+        NSString *name = src.lastPathComponent.length > 0 ? src.lastPathComponent : @"ImportedFile";
+        NSURL *dst = [impDir URLByAppendingPathComponent:name];
+        [NSFileManager.defaultManager removeItemAtURL:dst error:nil];
+        BOOL ok = [NSFileManager.defaultManager copyItemAtURL:src toURL:dst error:nil];
+        if (accessing) [src stopAccessingSecurityScopedResource];
+        [out addObject:(ok ? dst : src)];
+    }
+    self.pickedURLs = out;
+    self.cancelled = (out.count == 0);
+    self.finished = YES;
+    if (self.onDone) self.onDone(out, self.cancelled);
+}
+- (void)documentPicker:(id)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    [self handleURLs:urls];
+}
+- (void)documentPicker:(id)controller didPickDocumentAtURL:(NSURL *)url {
+    (void)controller;
+    [self handleURLs:(url ? @[url] : @[])];
+}
+- (void)documentPickerWasCancelled:(id)controller {
+    (void)controller;
+    self.pickedURLs = @[];
+    self.cancelled = YES;
+    self.finished = YES;
+    if (self.onDone) self.onDone(@[], YES);
+}
+@end
+
+static const char kOpenPanelURLs = 0;
+static const char kOpenPanelMulti = 0;
+
+static id openpanel_create(id self, SEL _cmd) {
+    (void)_cmd;
+    return [[self alloc] init];
+}
+static void openpanel_set_multi(id self, SEL _cmd, BOOL allow) {
+    (void)_cmd;
+    objc_setAssociatedObject(self, &kOpenPanelMulti, @(allow), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static NSArray<NSURL *> *openpanel_urls(id self, SEL _cmd) {
+    (void)_cmd;
+    return objc_getAssociatedObject(self, &kOpenPanelURLs) ?: @[];
+}
+static NSURL *openpanel_url(id self, SEL _cmd) {
+    return openpanel_urls(self, _cmd).firstObject;
+}
+static NSArray<NSString *> *openpanel_filenames(id self, SEL _cmd) {
+    NSArray<NSURL *> *urls = openpanel_urls(self, _cmd);
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
+    for (NSURL *u in urls) {
+        if (u.path) [paths addObject:u.path];
+    }
+    return paths;
+}
+static NSString *openpanel_filename(id self, SEL _cmd) {
+    return openpanel_url(self, _cmd).path;
+}
+static id find_presenting_vc(void) {
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (!appCls) return nil;
+    id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+    NSArray *wins = app ? ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
+    id bestWin = nil;
+    for (id w in wins) {
+        BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
+        id rvc = ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("rootViewController"));
+        if (!hidden && rvc) {
+            BOOL isKey = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isKeyWindow"));
+            if (isKey) { bestWin = w; break; }
+            if (!bestWin) bestWin = w;
+        }
+    }
+    id vc = bestWin ? ((id (*)(id, SEL))objc_msgSend)(bestWin, sel_registerName("rootViewController")) : nil;
+    while (vc) {
+        id presented = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("presentedViewController"));
+        if (!presented) break;
+        vc = presented;
+    }
+    return vc;
+}
+static void openpanel_present(id panel, void (^completion)(NSInteger result)) {
+    Class pickerCls = NSClassFromString(@"UIDocumentPickerViewController");
+    id vc = find_presenting_vc();
+    if (!pickerCls || !vc) {
+        if (completion) completion(0);
+        return;
+    }
+    id picker = nil;
+    Class utCls = NSClassFromString(@"UTType");
+    if (utCls && [pickerCls instancesRespondToSelector:sel_registerName("initForOpeningContentTypes:asCopy:")]) {
+        id itemType = ((id (*)(Class, SEL, id))objc_msgSend)(utCls, sel_registerName("typeWithIdentifier:"), @"public.item");
+        NSArray *types = itemType ? @[itemType] : @[];
+        picker = ((id (*)(id, SEL, id, BOOL))objc_msgSend)([pickerCls alloc], sel_registerName("initForOpeningContentTypes:asCopy:"), types, YES);
+    } else {
+        picker = ((id (*)(id, SEL, id, NSUInteger))objc_msgSend)([pickerCls alloc], sel_registerName("initWithDocumentTypes:inMode:"), @[@"public.item", @"public.data"], 0);
+    }
+    if (!picker) {
+        if (completion) completion(0);
+        return;
+    }
+    BOOL multi = [objc_getAssociatedObject(panel, &kOpenPanelMulti) boolValue];
+    if ([picker respondsToSelector:sel_registerName("setAllowsMultipleSelection:")]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(picker, sel_registerName("setAllowsMultipleSelection:"), multi);
+    }
+    RbxOpenPanelDelegate *del = [[RbxOpenPanelDelegate alloc] init];
+    del.onDone = ^(NSArray<NSURL *> *urls, BOOL cancelled) {
+        objc_setAssociatedObject(panel, &kOpenPanelURLs, urls, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(picker, &kOpenPanelURLs, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (completion) completion(cancelled ? 0 : 1);
+    };
+    objc_setAssociatedObject(picker, &kOpenPanelURLs, del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((void (*)(id, SEL, id))objc_msgSend)(picker, sel_registerName("setDelegate:"), del);
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(vc, sel_registerName("presentViewController:animated:completion:"), picker, YES, nil);
+}
+static NSInteger openpanel_run_modal(id self, SEL _cmd) {
+    (void)_cmd;
+    __block BOOL done = NO;
+    __block NSInteger res = 0;
+    dispatch_block_t show = ^{
+        openpanel_present(self, ^(NSInteger r) {
+            res = r;
+            done = YES;
+        });
+    };
+    if ([NSThread isMainThread]) show();
+    else dispatch_sync(dispatch_get_main_queue(), show);
+    while (!done) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    }
+    return res;
+}
+static void openpanel_begin(id self, SEL _cmd, void (^handler)(NSInteger)) {
+    (void)_cmd;
+    if ([NSThread isMainThread]) openpanel_present(self, handler);
+    else dispatch_async(dispatch_get_main_queue(), ^{ openpanel_present(self, handler); });
+}
+static void openpanel_begin_sheet(id self, SEL _cmd, id win, void (^handler)(NSInteger)) {
+    (void)_cmd; (void)win;
+    if ([NSThread isMainThread]) openpanel_present(self, handler);
+    else dispatch_async(dispatch_get_main_queue(), ^{ openpanel_present(self, handler); });
+}
+__attribute__((constructor)) static void rbxport_hook_open_panel(void) {
+    unsigned int count = 0;
+    Class *list = objc_copyClassList(&count);
+    if (!list) return;
+    for (unsigned int i = 0; i < count; i++) {
+        if (strcmp(class_getName(list[i]), "NSOpenPanel") == 0) {
+            Class c = list[i];
+            Class meta = object_getClass((id)c);
+            class_replaceMethod(meta, sel_registerName("openPanel"), (IMP)openpanel_create, "@@:");
+            class_replaceMethod(c, sel_registerName("setAllowsMultipleSelection:"), (IMP)openpanel_set_multi, "v@:B");
+            class_replaceMethod(c, sel_registerName("URLs"), (IMP)openpanel_urls, "@@:");
+            class_replaceMethod(c, sel_registerName("URL"), (IMP)openpanel_url, "@@:");
+            class_replaceMethod(c, sel_registerName("filenames"), (IMP)openpanel_filenames, "@@:");
+            class_replaceMethod(c, sel_registerName("filename"), (IMP)openpanel_filename, "@@:");
+            class_replaceMethod(c, sel_registerName("runModal"), (IMP)openpanel_run_modal, "q@:");
+            class_replaceMethod(c, sel_registerName("beginWithCompletionHandler:"), (IMP)openpanel_begin, "v@:@?");
+            class_replaceMethod(c, sel_registerName("beginSheetModalForWindow:completionHandler:"), (IMP)openpanel_begin_sheet, "v@:@@?");
+        }
+    }
+    free(list);
+}

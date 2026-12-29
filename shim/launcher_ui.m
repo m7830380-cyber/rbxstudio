@@ -1,6 +1,7 @@
 // Native UIKit pre-launch settings screen shown before Studio's QApplication starts.
 // Lets the user pick UI scale (QT_SCALE_FACTOR), toggle mobile controls, and copy logs.
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -12,6 +13,12 @@ static NSString *const kPrefScale = @"RbxPortUIScale";
 static NSString *const kPrefMobileControls = @"RbxPortMobileControls";
 static NSString *const kPrefControlsLayout = @"RbxPortControlsLayoutV1";
 static NSString *const kPrefControlsOpacity = @"RbxPortControlsOpacity";
+static NSString *const kPrefSelectedPlace = @"RbxPortSelectedPlacePath";
+
+static char g_selected_place_buf[4096] = {0};
+const char *rbx_selected_place_path(void) {
+    return g_selected_place_buf[0] ? g_selected_place_buf : NULL;
+}
 
 typedef struct {
     const char *key;
@@ -477,12 +484,16 @@ static void apply_launch_env(double scale, BOOL mobileControls) {
     setenv("RBXPORT_MOBILE_CONTROLS", mobileControls ? "1" : "0", 1);
 }
 
-@interface RbxLauncherVC : UIViewController
+@interface RbxLauncherVC : UIViewController <UIDocumentPickerDelegate>
 @property (nonatomic, strong) UILabel *scaleValueLabel;
 @property (nonatomic, strong) UISegmentedControl *presetControl;
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISwitch *controlsSwitch;
 @property (nonatomic, strong) UIButton *editLayoutBtn;
+@property (nonatomic, strong) UIButton *importPlaceBtn;
+@property (nonatomic, strong) UIButton *clearPlaceBtn;
+@property (nonatomic, strong) UILabel *placeStatusLabel;
+@property (nonatomic, copy) NSString *selectedPlacePath;
 @property (nonatomic, strong) UIButton *logCopyBtn;
 @property (nonatomic, strong) UIButton *launchBtn;
 @property (nonatomic, assign) double currentScale;
@@ -637,6 +648,48 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     self.editLayoutBtn.alpha = savedControls ? 1.0 : 0.45;
     [stack addArrangedSubview:self.editLayoutBtn];
 
+    // Import .rbxl / .rbxlx place file row
+    UIStackView *placeRow = [[UIStackView alloc] init];
+    placeRow.axis = UILayoutConstraintAxisHorizontal;
+    placeRow.spacing = 8.0;
+
+    self.importPlaceBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.importPlaceBtn setTitle:@"Import Place (.rbxl / .rbxlx)" forState:UIControlStateNormal];
+    [self.importPlaceBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.importPlaceBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    self.importPlaceBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.62 blue:0.42 alpha:0.32];
+    self.importPlaceBtn.layer.cornerRadius = 10.0;
+    self.importPlaceBtn.layer.borderWidth = 1.0;
+    self.importPlaceBtn.layer.borderColor = [UIColor colorWithRed:0.24 green:0.78 blue:0.52 alpha:0.55].CGColor;
+    [self.importPlaceBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.importPlaceBtn addTarget:self action:@selector(importPlaceTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    self.clearPlaceBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.clearPlaceBtn setTitle:@"Clear" forState:UIControlStateNormal];
+    [self.clearPlaceBtn setTitleColor:[UIColor colorWithWhite:0.90 alpha:1.0] forState:UIControlStateNormal];
+    self.clearPlaceBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    self.clearPlaceBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    self.clearPlaceBtn.layer.cornerRadius = 10.0;
+    [self.clearPlaceBtn.widthAnchor constraintEqualToConstant:64.0].active = YES;
+    [self.clearPlaceBtn.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.clearPlaceBtn addTarget:self action:@selector(clearPlaceTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    [placeRow addArrangedSubview:self.importPlaceBtn];
+    [placeRow addArrangedSubview:self.clearPlaceBtn];
+    [stack addArrangedSubview:placeRow];
+
+    self.placeStatusLabel = [[UILabel alloc] init];
+    self.placeStatusLabel.font = [UIFont systemFontOfSize:12.0];
+    self.placeStatusLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+    self.placeStatusLabel.numberOfLines = 2;
+    [stack addArrangedSubview:self.placeStatusLabel];
+
+    NSString *savedPlace = [ud stringForKey:kPrefSelectedPlace];
+    if (savedPlace.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:savedPlace]) {
+        self.selectedPlacePath = savedPlace;
+    }
+    [self updatePlaceUI];
+
     // Utility buttons
     UIStackView *utilRow = [[UIStackView alloc] init];
     utilRow.axis = UILayoutConstraintAxisHorizontal;
@@ -756,6 +809,89 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     [self presentViewController:ed animated:YES completion:nil];
 }
 
+- (void)updatePlaceUI {
+    if (self.selectedPlacePath.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:self.selectedPlacePath]) {
+        self.placeStatusLabel.text = [NSString stringWithFormat:@"Selected place: %@", self.selectedPlacePath.lastPathComponent];
+        self.placeStatusLabel.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:0.64 alpha:1.0];
+        self.clearPlaceBtn.hidden = NO;
+    } else {
+        self.selectedPlacePath = nil;
+        self.placeStatusLabel.text = @"No place file selected (launches to Start Page).";
+        self.placeStatusLabel.textColor = [UIColor colorWithWhite:0.60 alpha:1.0];
+        self.clearPlaceBtn.hidden = YES;
+    }
+}
+
+- (void)importPlaceTapped:(id)sender {
+    (void)sender;
+    UIDocumentPickerViewController *picker = nil;
+    if (@available(iOS 14.0, *)) {
+        picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+    } else {
+        picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.item", @"public.data"]
+                                                                        inMode:UIDocumentPickerModeImport];
+    }
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)clearPlaceTapped:(id)sender {
+    (void)sender;
+    self.selectedPlacePath = nil;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kPrefSelectedPlace];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self updatePlaceUI];
+}
+
+- (void)showPlaceAlert:(NSString *)title message:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *src = urls.firstObject;
+    if (!src) return;
+    NSString *ext = src.pathExtension.lowercaseString;
+    if (![ext isEqualToString:@"rbxl"] && ![ext isEqualToString:@"rbxlx"]) {
+        [self showPlaceAlert:@"Unsupported File"
+                     message:@"Please choose a Roblox place file ending in .rbxl or .rbxlx."];
+        return;
+    }
+
+    BOOL accessing = [src startAccessingSecurityScopedResource];
+    NSArray<NSURL *> *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+    NSURL *docsDir = docs.firstObject ?: [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"] isDirectory:YES];
+    NSURL *placesDir = [docsDir URLByAppendingPathComponent:@"ImportedPlaces" isDirectory:YES];
+    NSError *err = nil;
+    [NSFileManager.defaultManager createDirectoryAtURL:placesDir withIntermediateDirectories:YES attributes:nil error:&err];
+    NSString *fname = src.lastPathComponent.length > 0 ? src.lastPathComponent : [@"ImportedPlace." stringByAppendingString:ext];
+    NSURL *dst = [placesDir URLByAppendingPathComponent:fname];
+    [NSFileManager.defaultManager removeItemAtURL:dst error:nil];
+    BOOL ok = [NSFileManager.defaultManager copyItemAtURL:src toURL:dst error:&err];
+    if (accessing) [src stopAccessingSecurityScopedResource];
+
+    if (!ok) {
+        [self showPlaceAlert:@"Import Failed"
+                     message:(err ? err.localizedDescription : @"Could not copy selected file into app Documents.")];
+        return;
+    }
+
+    self.selectedPlacePath = dst.path;
+    [[NSUserDefaults standardUserDefaults] setObject:self.selectedPlacePath forKey:kPrefSelectedPlace];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    rbx_launcher_log("launcher_ui: imported place %s", self.selectedPlacePath.fileSystemRepresentation);
+    [self updatePlaceUI];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+}
+
 - (void)resetTapped:(id)sender {
     (void)sender;
     self.currentScale = 0.75;
@@ -763,10 +899,13 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     self.controlsSwitch.on = YES;
     self.editLayoutBtn.enabled = YES;
     self.editLayoutBtn.alpha = 1.0;
+    self.selectedPlacePath = nil;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud removeObjectForKey:kPrefControlsLayout];
     [ud removeObjectForKey:kPrefControlsOpacity];
+    [ud removeObjectForKey:kPrefSelectedPlace];
     [ud synchronize];
+    [self updatePlaceUI];
     [self updateScaleUI];
 }
 
@@ -809,6 +948,13 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setDouble:self.currentScale forKey:kPrefScale];
     [ud setBool:self.controlsSwitch.isOn forKey:kPrefMobileControls];
+    if (self.selectedPlacePath.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:self.selectedPlacePath]) {
+        strlcpy(g_selected_place_buf, self.selectedPlacePath.fileSystemRepresentation, sizeof g_selected_place_buf);
+        [ud setObject:self.selectedPlacePath forKey:kPrefSelectedPlace];
+    } else {
+        g_selected_place_buf[0] = '\0';
+        [ud removeObjectForKey:kPrefSelectedPlace];
+    }
     [ud synchronize];
     if (self.onLaunch) self.onLaunch(self.currentScale, self.controlsSwitch.isOn);
 }

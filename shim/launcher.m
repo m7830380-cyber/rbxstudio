@@ -110,6 +110,7 @@ static void install_crash_reporter(const struct mach_header *hdr) {
 }
 
 extern void rbx_install_launcher_hook(void);
+extern const char *rbx_selected_place_path(void);
 static void *g_qios;
 
 static int studio_main(int argc, char **argv) {
@@ -119,9 +120,35 @@ static int studio_main(int argc, char **argv) {
         void (*install_ctrl)(void) = (void (*)(void))dlsym(g_qios, "rbx_install_mobile_controls_delayed");
         if (install_ctrl) install_ctrl();
     }
+    const char *place = rbx_selected_place_path();
+    int eff_argc = argc;
+    char **eff_argv = argv;
+    char **custom_argv = NULL;
+    if (place && *place) {
+        BOOL has_local = NO;
+        for (int i = 1; i < argc; i++) {
+            if (argv[i] && strcmp(argv[i], "-localPlaceFile") == 0) { has_local = YES; break; }
+        }
+        if (!has_local) {
+            custom_argv = calloc((size_t)argc + 3, sizeof(char *));
+            if (custom_argv) {
+                for (int i = 0; i < argc; i++) custom_argv[i] = argv[i];
+                custom_argv[argc] = (char *)"-localPlaceFile";
+                custom_argv[argc + 1] = strdup(place);
+                custom_argv[argc + 2] = NULL;
+                eff_argc = argc + 2;
+                eff_argv = custom_argv;
+                say("launcher: opening imported place %s", place);
+            }
+        }
+    }
     say("launcher: entering Studio main (argc=%d, QT_SCALE_FACTOR=%s, MOBILE_CONTROLS=%s)",
-        argc, getenv("QT_SCALE_FACTOR") ?: "-", getenv("RBXPORT_MOBILE_CONTROLS") ?: "-");
-    int r = g_entry(argc, argv, environ, g_apple);
+        eff_argc, getenv("QT_SCALE_FACTOR") ?: "-", getenv("RBXPORT_MOBILE_CONTROLS") ?: "-");
+    int r = g_entry(eff_argc, eff_argv, environ, g_apple);
+    if (custom_argv) {
+        free(custom_argv[argc + 1]);
+        free(custom_argv);
+    }
     say("launcher: Studio main returned %d", r);
     return r;
 }
