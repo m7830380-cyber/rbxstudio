@@ -53,32 +53,63 @@ static QWindow *rbx_find_key_window(void) {
     return rbx_find_top_window();
 }
 
+static bool rbx_qwindow_view_visible(QWindow *w) {
+    if (!w) return false;
+    WId wid = w->winId();
+    if (!wid) return true;
+    UIView *v = (__bridge UIView *)(void *)wid;
+    if (![v isKindOfClass:[UIView class]]) return true;
+    return !v.hidden && v.alpha > 0.01 && v.window != nil;
+}
+
+static bool rbx_is_viewport_name(const QString &name) {
+    return name.contains(QStringLiteral("QEngineWidget"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive);
+}
+
+static bool rbx_is_named_render(const QString &name) {
+    return name.contains(QStringLiteral("Viewport"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Render"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Game"), Qt::CaseInsensitive);
+}
+
 static QWindow *rbx_find_viewport_window(void) {
-    // 1. Prefer QEngineWidgetWindow (Studio's actual 3D viewport QWindow).
+    // 1. Prefer focused QEngineWidgetWindow if it is visible and exposed.
+    if (QWindow *fw = QGuiApplication::focusWindow()) {
+        if (fw->isVisible() && fw->isExposed() && rbx_is_viewport_name(fw->objectName()) &&
+            fw->width() >= 32 && fw->height() >= 32 && rbx_qwindow_view_visible(fw)) {
+            return fw;
+        }
+    }
+    // 2. Prefer QEngineWidgetWindow (Studio's actual 3D viewport QWindow).
     //    During Play Solo multiple QEngineWidgetWindows may exist (Edit + PlayClient);
-    //    using >= prefers the most recently created exposed one of equal/larger size.
-    // 2. Fall back to other explicitly named viewport/render child QWindows.
-    // 3. Otherwise fall back to the top-level focus window.
+    //    prefer actually visible UIViews and the most recently created exposed one.
+    // 3. Fall back to other explicitly named viewport/render child QWindows.
+    // 4. Otherwise fall back to the top-level focus window.
     QWindow *bestEngine = nullptr;
     qint64 bestEngineArea = 0;
+    QWindow *bestEngineFallback = nullptr;
+    qint64 bestEngineFallbackArea = 0;
     QWindow *bestNamed = nullptr;
     qint64 bestNamedArea = 0;
     const auto wins = QGuiApplication::allWindows();
     for (QWindow *w : wins) {
         if (!w || !w->isVisible() || !w->isExposed() || w->parent() == nullptr) continue;
         QSize sz = w->size();
+        if (sz.width() < 32 || sz.height() < 32) continue;
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
-        if (area < 10000) continue;
         QString name = w->objectName();
-        if (name.contains(QStringLiteral("QEngineWidget"), Qt::CaseInsensitive) ||
-            name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive)) {
-            if (area >= bestEngineArea) {
-                bestEngineArea = area;
-                bestEngine = w;
+        if (rbx_is_viewport_name(name)) {
+            if (rbx_qwindow_view_visible(w)) {
+                if (area >= bestEngineArea) {
+                    bestEngineArea = area;
+                    bestEngine = w;
+                }
+            } else if (area >= bestEngineFallbackArea) {
+                bestEngineFallbackArea = area;
+                bestEngineFallback = w;
             }
-        } else if (name.contains(QStringLiteral("Viewport"), Qt::CaseInsensitive) ||
-                   name.contains(QStringLiteral("Render"), Qt::CaseInsensitive) ||
-                   name.contains(QStringLiteral("Game"), Qt::CaseInsensitive)) {
+        } else if (area >= 10000 && rbx_is_named_render(name)) {
             if (area >= bestNamedArea) {
                 bestNamedArea = area;
                 bestNamed = w;
@@ -86,6 +117,7 @@ static QWindow *rbx_find_viewport_window(void) {
         }
     }
     if (bestEngine) return bestEngine;
+    if (bestEngineFallback) return bestEngineFallback;
     if (bestNamed) return bestNamed;
     return rbx_find_key_window();
 }
@@ -237,12 +269,28 @@ static void rbx_update_virtual_cursor(double gx, double gy) {
     if (fn) fn(gx, gy);
 }
 
+static void rbx_update_pressed_buttons(Qt::MouseButtons buttons) {
+    static void (*fn)(uint32_t) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "rbxport_set_pressed_mouse_buttons");
+    }
+    if (!fn) return;
+    uint32_t mask = 0;
+    if (buttons & Qt::LeftButton)   mask |= 1u;
+    if (buttons & Qt::RightButton)  mask |= 2u;
+    if (buttons & Qt::MiddleButton) mask |= 4u;
+    fn(mask);
+}
+
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                            Qt::MouseButton btn, Qt::MouseButtons buttons) {
+    rbx_update_pressed_buttons(buttons);
     if (!w || !w->isVisible()) return;
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
     rbx_update_virtual_cursor(global.x(), global.y());
-    if (g_mouse_log_count < 10) {
+    if (g_mouse_log_count < 16) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
         fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) win=%p(%s)\n",
@@ -270,7 +318,9 @@ static void rbx_send_wheel(int deltaY) {
 @property (nonatomic, assign) BOOL keyW, keyA, keyS, keyD;
 @end
 
-@implementation RbxJoystickView
+@implementation RbxJoystickView {
+    __weak UITouch *_activeTouch;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -328,6 +378,7 @@ static void rbx_send_wheel(int deltaY) {
 }
 
 - (void)resetStick {
+    _activeTouch = nil;
     self.knob.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     [self setKey:Qt::Key_W held:NO state:&_keyW];
     [self setKey:Qt::Key_S held:NO state:&_keyS];
@@ -337,19 +388,27 @@ static void rbx_send_wheel(int deltaY) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self updateWithPoint:[touches.anyObject locationInView:self]];
+    if (_activeTouch) return;
+    UITouch *t = touches.anyObject;
+    if (!t) return;
+    _activeTouch = t;
+    [self updateWithPoint:[t locationInView:self]];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self updateWithPoint:[touches.anyObject locationInView:self]];
+    UITouch *t = _activeTouch;
+    if (!t || ![touches containsObject:t]) return;
+    [self updateWithPoint:[t locationInView:self]];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)touches; (void)event;
-    [self resetStick];
+    (void)event;
+    UITouch *t = _activeTouch;
+    if (!t || [touches containsObject:t]) [self resetStick];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)touches; (void)event;
-    [self resetStick];
+    (void)event;
+    UITouch *t = _activeTouch;
+    if (!t || [touches containsObject:t]) [self resetStick];
 }
 @end
 
@@ -363,6 +422,7 @@ static void rbx_send_wheel(int deltaY) {
 @end
 
 @implementation RbxLookPadView {
+    __weak UITouch *_activeTouch;
     QPointer<QWindow> _activeWin;
     QPointF _virtualPos;
 }
@@ -396,10 +456,13 @@ static void rbx_send_wheel(int deltaY) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    if (_activeTouch) return;
+    if (_activeWin) [self endLook];
     UITouch *touch = touches.anyObject;
     if (!touch) return;
     QWindow *w = rbx_find_viewport_window();
     if (!w) return;
+    _activeTouch = touch;
     _activeWin = w;
     self.activeBtn = self.panMode ? Qt::MiddleButton : Qt::RightButton;
     self.lastTouch = [touch locationInView:self];
@@ -410,10 +473,13 @@ static void rbx_send_wheel(int deltaY) {
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    UITouch *touch = _activeTouch;
+    if (!touch || ![touches containsObject:touch]) return;
     QWindow *w = _activeWin.data();
-    if (!w) return;
-    UITouch *touch = touches.anyObject;
-    if (!touch) return;
+    if (!w) {
+        [self endLook];
+        return;
+    }
     CGPoint pt = [touch locationInView:self];
     CGFloat dx = (pt.x - self.lastTouch.x) * 1.6;
     CGFloat dy = (pt.y - self.lastTouch.y) * 1.6;
@@ -426,18 +492,23 @@ static void rbx_send_wheel(int deltaY) {
     QWindow *w = _activeWin.data();
     if (w) {
         rbx_send_mouse(w, QEvent::MouseButtonRelease, _virtualPos, self.activeBtn, Qt::NoButton);
+    } else {
+        rbx_update_pressed_buttons(Qt::NoButton);
     }
+    _activeTouch = nil;
     _activeWin = nullptr;
     self.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.55];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)touches; (void)event;
-    [self endLook];
+    (void)event;
+    UITouch *touch = _activeTouch;
+    if (!touch || [touches containsObject:touch]) [self endLook];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)touches; (void)event;
-    [self endLook];
+    (void)event;
+    UITouch *touch = _activeTouch;
+    if (!touch || [touches containsObject:touch]) [self endLook];
 }
 @end
 
@@ -472,8 +543,15 @@ static void rbx_send_wheel(int deltaY) {
             rbx_tap_key(Qt::Key_Return, Qt::NoModifier, QStringLiteral("\r"));
         } else {
             QString qs = QString(QChar(ch));
-            int qtKey = (ch >= 'a' && ch <= 'z') ? (Qt::Key_A + (ch - 'a')) : (int)ch;
-            rbx_tap_key(qtKey, Qt::NoModifier, qs);
+            Qt::KeyboardModifiers mods = Qt::NoModifier;
+            int qtKey = (int)ch;
+            if (ch >= 'a' && ch <= 'z') {
+                qtKey = Qt::Key_A + (ch - 'a');
+            } else if (ch >= 'A' && ch <= 'Z') {
+                qtKey = Qt::Key_A + (ch - 'A');
+                mods |= Qt::ShiftModifier;
+            }
+            rbx_tap_key(qtKey, mods, qs);
         }
     }
     self.text = @" ";
@@ -483,6 +561,13 @@ static void rbx_send_wheel(int deltaY) {
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     rbx_tap_key(Qt::Key_Return, Qt::NoModifier, QStringLiteral("\r"));
     [textField resignFirstResponder];
+    QWindow *top = rbx_find_top_window();
+    if (top && top->winId()) {
+        UIView *v = (__bridge UIView *)(void *)top->winId();
+        if ([v isKindOfClass:[UIView class]] && v.window) {
+            [v.window makeKeyWindow];
+        }
+    }
     return NO;
 }
 @end
@@ -552,7 +637,12 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 @property (nonatomic, assign) int zoomDir;
 @end
 
-@implementation RbxMobileControlsVC
+@implementation RbxMobileControlsVC {
+    BOOL _eHeld;
+    BOOL _qHeld;
+    BOOL _spaceHeld;
+    BOOL _draggingPill;
+}
 
 - (void)loadView {
     self.view = [[RbxPassthroughView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -726,18 +816,22 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     [self applyLayoutForView:self.rightCol  key:@"rightCol"  inBounds:cb saved:saved allowHide:YES];
     [self applyLayoutForView:self.actionBar key:@"actionBar" inBounds:cb saved:saved allowHide:YES];
 
-    CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
-    if (safeRect.size.width < 10.0) safeRect = self.view.bounds;
-    [self applyLayoutForView:self.togglePill key:@"togglePill" inBounds:safeRect saved:saved allowHide:NO];
+    if (!_draggingPill) {
+        CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
+        if (safeRect.size.width < 10.0) safeRect = self.view.bounds;
+        [self applyLayoutForView:self.togglePill key:@"togglePill" inBounds:safeRect saved:saved allowHide:NO];
+    }
 }
 
 - (void)dragPill:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) _draggingPill = YES;
     CGPoint t = [g translationInView:self.view];
     CGPoint c = self.togglePill.center;
     c.x += t.x; c.y += t.y;
     self.togglePill.center = c;
     [g setTranslation:CGPointZero inView:self.view];
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        _draggingPill = NO;
         CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
         if (safeRect.size.width > 10.0 && safeRect.size.height > 10.0) {
             CGFloat nx = MAX(0.0, MIN(1.0, (c.x - safeRect.origin.x) / safeRect.size.width));
@@ -754,18 +848,33 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     }
 }
 
+- (void)releaseActiveInputs {
+    [self zoomStop];
+    [self.joystick resetStick];
+    [self.lookPad endLook];
+    if (_eHeld) { _eHeld = NO; rbx_send_key(Qt::Key_E, false); }
+    if (_qHeld) { _qHeld = NO; rbx_send_key(Qt::Key_Q, false); }
+    if (_spaceHeld) { _spaceHeld = NO; rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self releaseActiveInputs];
+}
+
 - (void)toggleControls {
     self.expanded = !self.expanded;
+    if (!self.expanded) [self releaseActiveInputs];
     self.controlsContainer.hidden = !self.expanded;
     [self.togglePill setTitle:(self.expanded ? @"Controls" : @"Show Pad") forState:UIControlStateNormal];
 }
 
-- (void)keyEDown { rbx_send_key(Qt::Key_E, true); }
-- (void)keyEUp   { rbx_send_key(Qt::Key_E, false); }
-- (void)keyQDown { rbx_send_key(Qt::Key_Q, true); }
-- (void)keyQUp   { rbx_send_key(Qt::Key_Q, false); }
-- (void)keySpaceDown { rbx_send_key(Qt::Key_Space, true, Qt::NoModifier, QStringLiteral(" ")); }
-- (void)keySpaceUp   { rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); }
+- (void)keyEDown { _eHeld = YES; rbx_send_key(Qt::Key_E, true); }
+- (void)keyEUp   { if (_eHeld) { _eHeld = NO; rbx_send_key(Qt::Key_E, false); } }
+- (void)keyQDown { _qHeld = YES; rbx_send_key(Qt::Key_Q, true); }
+- (void)keyQUp   { if (_qHeld) { _qHeld = NO; rbx_send_key(Qt::Key_Q, false); } }
+- (void)keySpaceDown { _spaceHeld = YES; rbx_send_key(Qt::Key_Space, true, Qt::NoModifier, QStringLiteral(" ")); }
+- (void)keySpaceUp   { if (_spaceHeld) { _spaceHeld = NO; rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); } }
 
 - (void)toggleShift {
     self.shiftHeld = !self.shiftHeld;
@@ -812,8 +921,18 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 - (void)actUndo  { rbx_tap_key(Qt::Key_Z, Qt::ControlModifier); }
 
 - (void)toggleKeyboard {
-    if (self.kbBridge.isFirstResponder) [self.kbBridge resignFirstResponder];
-    else [self.kbBridge becomeFirstResponder];
+    if (self.kbBridge.isFirstResponder) {
+        [self.kbBridge resignFirstResponder];
+        QWindow *top = rbx_find_top_window();
+        if (top && top->winId()) {
+            UIView *v = (__bridge UIView *)(void *)top->winId();
+            if ([v isKindOfClass:[UIView class]] && v.window) {
+                [v.window makeKeyWindow];
+            }
+        }
+    } else {
+        [self.kbBridge becomeFirstResponder];
+    }
 }
 
 @end
@@ -939,22 +1058,41 @@ extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_contro
                         sz.width(), sz.height(), w->metaObject()->className(), nm.constData());
             }
             fflush(stderr);
-            fprintf(stderr, "autotest: testing Look RightButton press+drag+release on vp=%p\n", (void *)vp);
+            fprintf(stderr, "autotest: testing multi-step Look RightButton + Pan MiddleButton on vp=%p\n", (void *)vp);
             fflush(stderr);
             if (vp) {
                 QPointer<QWindow> qvp(vp);
                 QPointF p0(vp->width() * 0.5, vp->height() * 0.5);
                 rbx_send_mouse(vp, QEvent::MouseButtonPress, p0, Qt::RightButton, Qt::RightButton);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                for (int step = 1; step <= 4; step++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(step * 100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (QWindow *w = qvp.data()) {
+                            rbx_send_mouse(w, QEvent::MouseMove, QPointF(p0.x() + step * 18.0, p0.y() + step * 7.0), Qt::NoButton, Qt::RightButton);
+                        }
+                    });
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     if (QWindow *w = qvp.data()) {
-                        rbx_send_mouse(w, QEvent::MouseMove, QPointF(p0.x() + 24.0, p0.y() + 10.0), Qt::NoButton, Qt::RightButton);
-                    }
-                });
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    if (QWindow *w = qvp.data()) {
-                        rbx_send_mouse(w, QEvent::MouseButtonRelease, QPointF(p0.x() + 24.0, p0.y() + 10.0), Qt::RightButton, Qt::NoButton);
+                        rbx_send_mouse(w, QEvent::MouseButtonRelease, QPointF(p0.x() + 72.0, p0.y() + 28.0), Qt::RightButton, Qt::NoButton);
                     }
                     fprintf(stderr, "autotest: Look press+drag+release completed\n");
+                    fflush(stderr);
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (QWindow *w = qvp.data()) {
+                        rbx_send_mouse(w, QEvent::MouseButtonPress, p0, Qt::MiddleButton, Qt::MiddleButton);
+                    }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (QWindow *w = qvp.data()) {
+                        rbx_send_mouse(w, QEvent::MouseMove, QPointF(p0.x() - 20.0, p0.y() + 12.0), Qt::NoButton, Qt::MiddleButton);
+                    }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1050 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (QWindow *w = qvp.data()) {
+                        rbx_send_mouse(w, QEvent::MouseButtonRelease, QPointF(p0.x() - 20.0, p0.y() + 12.0), Qt::MiddleButton, Qt::NoButton);
+                    }
+                    fprintf(stderr, "autotest: Pan press+drag+release completed\n");
                     fflush(stderr);
                 });
             }
@@ -966,12 +1104,35 @@ extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_contro
                     rbx_send_key_to(target, Qt::Key_F5, false);
                 }
             });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                QWindow *pvp = rbx_find_viewport_window();
+                fprintf(stderr, "autotest: Play Solo Look + WASD check on vp=%p\n", (void *)pvp);
+                fflush(stderr);
+                if (pvp) {
+                    QPointer<QWindow> qpvp(pvp);
+                    QPointF p1(pvp->width() * 0.5, pvp->height() * 0.5);
+                    rbx_send_key(Qt::Key_W, true);
+                    rbx_send_mouse(pvp, QEvent::MouseButtonPress, p1, Qt::RightButton, Qt::RightButton);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (QWindow *w = qpvp.data()) {
+                            rbx_send_mouse(w, QEvent::MouseMove, QPointF(p1.x() + 28.0, p1.y() - 10.0), Qt::NoButton, Qt::RightButton);
+                        }
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(360 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (QWindow *w = qpvp.data()) {
+                            rbx_send_mouse(w, QEvent::MouseButtonRelease, QPointF(p1.x() + 28.0, p1.y() - 10.0), Qt::RightButton, Qt::NoButton);
+                        }
+                        rbx_send_key(Qt::Key_W, false);
+                        fprintf(stderr, "autotest: Play Solo Look + WASD completed\n");
+                        fflush(stderr);
+                    });
+                }
+            });
         });
     }
 
-    const char *synth = getenv("RBXPORT_SYNTH_AUTH");
     const char *direct = getenv("RBXPORT_DIRECT");
-    if ((synth && *synth == '1') || (direct && *direct == '1')) return;
+    if (direct && *direct == '1') return;
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         const char *en = getenv("RBXPORT_MOBILE_CONTROLS");

@@ -113,6 +113,8 @@ extern void rbx_install_launcher_hook(void);
 static void *g_qios;
 
 static int studio_main(int argc, char **argv) {
+    void (*notify_started)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "rbxport_notify_studio_started");
+    if (notify_started) notify_started();
     if (g_qios) {
         void (*install_ctrl)(void) = (void (*)(void))dlsym(g_qios, "rbx_install_mobile_controls_delayed");
         if (install_ctrl) install_ctrl();

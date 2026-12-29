@@ -1,6 +1,7 @@
 // C++ exception tracing for the ported Studio: logs every throw (type, what(), thrower), so a catch
 // that turns an iOS incompatibility into a generic dialog ("files are missing or corrupted") still
 // leaves the real reason in the port log.
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,12 +53,12 @@ void frame(char *out, size_t n, void *a) {
     } else snprintf(out, n, "0x%lx", (unsigned long)(uintptr_t)a);
 }
 
-int g_throws;
+std::atomic<int> g_throws{0};
 
 }  // namespace
 
 extern "C" __attribute__((noreturn)) void shim_cxa_throw(void *obj, std::type_info *tinfo, void (*dest)(void *)) {
-    if (g_throws++ < 400) {
+    if (g_throws.fetch_add(1, std::memory_order_relaxed) < 400) {
         const char *what = "";
         long off = exception_offset(tinfo);
         if (off >= 0) what = ((const std::exception *)((char *)obj + off))->what();

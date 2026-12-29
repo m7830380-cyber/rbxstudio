@@ -570,7 +570,8 @@ def summarize_port_log(out: Path):
     keep = []
     seen = set()
     import re
-    pat = re.compile(r"^(====|launcher:|alloc |malloc zone|stub msg|throw |NSAlert|metallib|newLibraryWith|"
+    pat = re.compile(r"^(====|launcher:|launcher_ui:|ime_guard:|mobile_ctrl:|autotest:|alloc |malloc zone|"
+                     r"stub |throw |NSAlert|metallib|newLibraryWith|CGWarp|CGAssociate|"
                      r"render pipeline|render encoder|cb commit|cb completed|supportsFamily|supportsFeatureSet|setLayer:|"
                      r"device |texture |heap |blit encoder|command buffer|=== fatal|uncaught |ignored |open )")
     for l in lines:

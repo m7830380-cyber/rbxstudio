@@ -5,6 +5,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <os/lock.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -454,7 +455,7 @@ static int shim_open(const char *p, int flags, ...) {
     // MemoryProfilingStorage opens its mapped file with O_TRUNC from two instances; the second
     // truncation can cut the file out from under the first one's mapping (SIGBUS). It ftruncates
     // to the size it needs right after, so dropping O_TRUNC is safe.
-    if ((flags & O_TRUNC) && p && strstr(p, "memProfStorage")) flags &= ~O_TRUNC;
+    if ((flags & O_TRUNC) && ((p && strstr(p, "memProfStorage")) || (q && strstr(q, "memProfStorage")))) flags &= ~O_TRUNC;
     int r = open(q, flags, mode);
     if (watched_path(p) || q != p || (flags & O_TRUNC)) shim_log("open %s flags %#x -> %d", q, flags, r);
     return r;
@@ -579,6 +580,8 @@ static void hook_responder(void) {
 }
 // iOS has a private NSColor class without AppKit's constructors; Studio builds colors with them and
 // only uses the result as a color object (CGColor). Answer with a UIColor.
+// Note: RbxShimCore also defines _OBJC_CLASS_$_NSColor for dyld binding, so both UIKitCore's
+// private NSColor and RbxShimCore's NSColor exist in the ObjC runtime; hook every class named NSColor.
 #include <objc/message.h>
 static id ui_rgba(double r, double g, double b, double a) {
     return ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(
@@ -586,19 +589,144 @@ static id ui_rgba(double r, double g, double b, double a) {
 }
 static id nscolor_rgba(id self, SEL _cmd, double r, double g, double b, double a) { return ui_rgba(r, g, b, a); }
 static id nscolor_white(id self, SEL _cmd, double w, double a) { return ui_rgba(w, w, w, a); }
-static void hook_nscolor(void) {
-    Class c = objc_getClass("NSColor");
-    if (!c) c = objc_allocateClassPair(objc_getClass("NSObject"), "NSColor", 0), objc_registerClassPair(c);
+static id nscolor_black(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 1.0); }
+static id nscolor_white1(id self, SEL _cmd) { return ui_rgba(1.0, 1.0, 1.0, 1.0); }
+static id nscolor_clear(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 0.0); }
+static id nscolor_gray(id self, SEL _cmd) { return ui_rgba(0.5, 0.5, 0.5, 1.0); }
+static void hook_nscolor_class(Class c) {
+    if (!c) return;
     Class meta = object_getClass((id)c);
     const char *rgba[] = {"colorWithSRGBRed:green:blue:alpha:", "colorWithCalibratedRed:green:blue:alpha:",
                           "colorWithDeviceRed:green:blue:alpha:", "colorWithRed:green:blue:alpha:",
                           "colorWithDisplayP3Red:green:blue:alpha:"};
     for (size_t i = 0; i < sizeof rgba / sizeof *rgba; i++)
-        class_addMethod(meta, sel_registerName(rgba[i]), (IMP)nscolor_rgba, "@@:dddd");
+        class_replaceMethod(meta, sel_registerName(rgba[i]), (IMP)nscolor_rgba, "@@:dddd");
     const char *white[] = {"colorWithCalibratedWhite:alpha:", "colorWithDeviceWhite:alpha:",
                            "colorWithGenericGamma22White:alpha:", "colorWithWhite:alpha:"};
     for (size_t i = 0; i < sizeof white / sizeof *white; i++)
-        class_addMethod(meta, sel_registerName(white[i]), (IMP)nscolor_white, "@@:dd");
+        class_replaceMethod(meta, sel_registerName(white[i]), (IMP)nscolor_white, "@@:dd");
+    class_replaceMethod(meta, sel_registerName("blackColor"), (IMP)nscolor_black, "@@:");
+    class_replaceMethod(meta, sel_registerName("whiteColor"), (IMP)nscolor_white1, "@@:");
+    class_replaceMethod(meta, sel_registerName("clearColor"), (IMP)nscolor_clear, "@@:");
+    class_replaceMethod(meta, sel_registerName("grayColor"), (IMP)nscolor_gray, "@@:");
+}
+static void hook_nscolor(void) {
+    unsigned int count = 0;
+    Class *list = objc_copyClassList(&count);
+    BOOL hooked = NO;
+    if (list) {
+        for (unsigned int i = 0; i < count; i++) {
+            if (strcmp(class_getName(list[i]), "NSColor") == 0) {
+                hook_nscolor_class(list[i]);
+                hooked = YES;
+            }
+        }
+        free(list);
+    }
+    if (!hooked) {
+        Class c = objc_getClass("NSColor");
+        if (!c) { c = objc_allocateClassPair(objc_getClass("NSObject"), "NSColor", 0); objc_registerClassPair(c); }
+        hook_nscolor_class(c);
+    }
+}
+
+// Virtual cursor / mouse / modifier state shared between mobile controls and Quartz/NSEvent shims.
+static os_unfair_lock g_cursor_lock = OS_UNFAIR_LOCK_INIT;
+static CGPoint g_rbx_virtual_cursor = { 0.0, 0.0 };
+static uint32_t g_rbx_pressed_mouse_buttons = 0;
+static uint64_t g_rbx_modifier_flags = 0;
+
+static CGPoint read_virtual_cursor(void) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    CGPoint pt = g_rbx_virtual_cursor;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return pt;
+}
+void rbxport_set_virtual_cursor(double x, double y) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_virtual_cursor = CGPointMake(x, y);
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
+void rbxport_set_pressed_mouse_buttons(uint32_t mask) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_pressed_mouse_buttons = mask;
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
+void rbxport_set_modifier_flags(uint64_t mask) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_modifier_flags = mask;
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
+
+static NSUInteger nsevent_pressed_buttons(id self, SEL _cmd) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    NSUInteger m = g_rbx_pressed_mouse_buttons;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return m;
+}
+static double nsevent_double_click_interval(id self, SEL _cmd) { return 0.5; }
+static double nsevent_key_repeat_delay(id self, SEL _cmd) { return 0.5; }
+static double nsevent_key_repeat_interval(id self, SEL _cmd) { return 0.05; }
+static CGPoint nsevent_mouse_location(id self, SEL _cmd) { return read_virtual_cursor(); }
+static NSUInteger nsevent_modifier_flags(id self, SEL _cmd) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    NSUInteger m = (NSUInteger)g_rbx_modifier_flags;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return m;
+}
+static double nsevent_zero_double(id self, SEL _cmd) { return 0.0; }
+static NSInteger nsevent_zero_int(id self, SEL _cmd) { return 0; }
+static void hook_nsevent_class(Class c) {
+    if (!c) return;
+    Class meta = object_getClass((id)c);
+    class_replaceMethod(meta, sel_registerName("pressedMouseButtons"), (IMP)nsevent_pressed_buttons, "Q@:");
+    class_replaceMethod(meta, sel_registerName("doubleClickInterval"), (IMP)nsevent_double_click_interval, "d@:");
+    class_replaceMethod(meta, sel_registerName("keyRepeatDelay"), (IMP)nsevent_key_repeat_delay, "d@:");
+    class_replaceMethod(meta, sel_registerName("keyRepeatInterval"), (IMP)nsevent_key_repeat_interval, "d@:");
+    class_replaceMethod(meta, sel_registerName("mouseLocation"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
+    class_replaceMethod(meta, sel_registerName("modifierFlags"), (IMP)nsevent_modifier_flags, "Q@:");
+    class_replaceMethod(c, sel_registerName("locationInWindow"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
+    class_replaceMethod(c, sel_registerName("deltaX"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("deltaY"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("deltaZ"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("scrollingDeltaX"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("scrollingDeltaY"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("timestamp"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("modifierFlags"), (IMP)nsevent_modifier_flags, "Q@:");
+    class_replaceMethod(c, sel_registerName("windowNumber"), (IMP)nsevent_zero_int, "q@:");
+}
+static void hook_nsevent(void) {
+    unsigned int count = 0;
+    Class *list = objc_copyClassList(&count);
+    BOOL hooked = NO;
+    if (list) {
+        for (unsigned int i = 0; i < count; i++) {
+            if (strcmp(class_getName(list[i]), "NSEvent") == 0) {
+                hook_nsevent_class(list[i]);
+                hooked = YES;
+            }
+        }
+        free(list);
+    }
+    if (!hooked) hook_nsevent_class(objc_getClass("NSEvent"));
+}
+static CGRect nsview_zero_rect(id self, SEL _cmd) { return CGRectZero; }
+static double nsview_one_double(id self, SEL _cmd) { return 1.0; }
+static void hook_nsview_stub(void) {
+    unsigned int count = 0;
+    Class *list = objc_copyClassList(&count);
+    if (!list) return;
+    for (unsigned int i = 0; i < count; i++) {
+        if (strcmp(class_getName(list[i]), "NSView") == 0) {
+            Class c = list[i];
+            class_replaceMethod(c, sel_registerName("frame"), (IMP)nsview_zero_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+            class_replaceMethod(c, sel_registerName("bounds"), (IMP)nsview_zero_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+            class_replaceMethod(c, sel_registerName("visibleRect"), (IMP)nsview_zero_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+            class_replaceMethod(c, sel_registerName("backingScaleFactor"), (IMP)nsview_one_double, "d@:");
+            class_replaceMethod(c, sel_registerName("alphaValue"), (IMP)nsview_one_double, "d@:");
+        }
+    }
+    free(list);
 }
 // NSScreen API sent to UIScreen (Studio's NSScreen references resolve to UIScreen objects).
 static IMP g_screen_orig_msig;
@@ -658,11 +786,11 @@ static void hook_uiscreen(void) {
 static void responder_image_added(const struct mach_header *mh, intptr_t slide) {
     bool was = g_responder_hooked;
     hook_responder();
-    if (!was && g_responder_hooked) hook_nscolor(), hook_uiscreen();
+    if (!was && g_responder_hooked) hook_nscolor(), hook_uiscreen(), hook_nsevent(), hook_nsview_stub();
 }
 __attribute__((constructor)) static void rbxport_hook_responder(void) {
     hook_responder();
-    if (g_responder_hooked) hook_nscolor(), hook_uiscreen();
+    if (g_responder_hooked) hook_nscolor(), hook_uiscreen(), hook_nsevent(), hook_nsview_stub();
     else _dyld_register_func_for_add_image(responder_image_added);
 }
 
@@ -945,6 +1073,17 @@ static double view_backing_scale(id self, SEL _cmd) {
     id screen = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIScreen"), sel_registerName("mainScreen"));
     return ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale"));
 }
+static CGRect view_visible_rect(id self, SEL _cmd) {
+    return ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+}
+static double view_alpha_value(id self, SEL _cmd) {
+    return ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("alpha"));
+}
+static CGPoint win_mouse_loc(id self, SEL _cmd) {
+    return read_virtual_cursor();
+}
+static CGPoint win_pass_point(id self, SEL _cmd, CGPoint pt) { return pt; }
+static CGRect win_pass_rect(id self, SEL _cmd, CGRect r) { return r; }
 // AppKit's -[NSView addSubview:positioned:relativeTo:] (NSWindowAbove=1, NSWindowBelow=-1).
 static void view_add_subview_positioned(id self, SEL _cmd, id view, long place, id other) {
     Class uiview = objc_getClass("UIView");
@@ -974,7 +1113,17 @@ static void hook_appkit_views(void) {
         class_addMethod(v, sel_registerName("setWantsLayer:"), (IMP)view_set_wants_layer, "v@:c");
         class_addMethod(v, sel_registerName("wantsLayer"), (IMP)view_wants_layer, "c@:");
         class_addMethod(v, sel_registerName("backingScaleFactor"), (IMP)view_backing_scale, "d@:");
+        class_addMethod(v, sel_registerName("visibleRect"), (IMP)view_visible_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:");
+        class_addMethod(v, sel_registerName("alphaValue"), (IMP)view_alpha_value, "d@:");
         class_addMethod(v, sel_registerName("addSubview:positioned:relativeTo:"), (IMP)view_add_subview_positioned, "v@:@q@");
+        Class winCls = objc_getClass("UIWindow");
+        if (winCls) {
+            class_addMethod(winCls, sel_registerName("mouseLocationOutsideOfEventStream"), (IMP)win_mouse_loc, "{CGPoint=dd}@:");
+            class_addMethod(winCls, sel_registerName("convertPointFromScreen:"), (IMP)win_pass_point, "{CGPoint=dd}@:{CGPoint=dd}");
+            class_addMethod(winCls, sel_registerName("convertPointToScreen:"), (IMP)win_pass_point, "{CGPoint=dd}@:{CGPoint=dd}");
+            class_addMethod(winCls, sel_registerName("convertRectFromScreen:"), (IMP)win_pass_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+            class_addMethod(winCls, sel_registerName("convertRectToScreen:"), (IMP)win_pass_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+        }
         Method mvbg = class_getInstanceMethod(v, sel_registerName("setBackgroundColor:"));
         if (mvbg) {
             g_orig_view_setbg = method_getImplementation(mvbg);
@@ -1402,8 +1551,15 @@ static BOOL shim_supfs(id self, SEL _cmd, NSUInteger fs) {
 }
 static id g_diag_win;
 static _Atomic int g_diag_shown;
+static _Atomic int g_studio_started;
+static void schedule_device_diag(void);
+void rbxport_notify_studio_started(void) {
+    atomic_store(&g_studio_started, 1);
+    schedule_device_diag();
+}
 static void show_device_diag_now(const char *trigger) {
     if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
+    if (!atomic_load(&g_studio_started)) return;
     if (g_commits > 0) return;
     if (atomic_exchange(&g_diag_shown, 1) != 0) return;
     NSString *trig = trigger ? [NSString stringWithUTF8String:trigger] : @"timeout";
@@ -1479,7 +1635,7 @@ static void show_device_diag_now(const char *trigger) {
 }
 void rbxport_on_throw(const char *type, const char *what) {
     (void)type;
-    if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH") || g_commits > 0 || !what) return;
+    if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH") || !atomic_load(&g_studio_started) || g_commits > 0 || !what) return;
     if (strstr(what, "Metal") || strstr(what, "metal") || strstr(what, "View is not") ||
         strstr(what, "shader") || strstr(what, "Shader") || strstr(what, "OpenGL") ||
         strstr(what, "graphics") || strstr(what, "Graphics") || strstr(what, "framebuffer") ||
@@ -1490,6 +1646,7 @@ void rbxport_on_throw(const char *type, const char *what) {
     }
 }
 static void schedule_device_diag(void) {
+    if (!atomic_load(&g_studio_started)) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
@@ -1719,44 +1876,52 @@ int shim_UCKeyTranslate(const void *layout, uint16_t code, uint16_t action, uint
     return 0;
 }
 
-// ---- Quartz Event Services / macOS Cursor (used by Studio 3D viewport right-click look) ----
+// ---- Quartz Event Services / macOS Cursor & Display (used by Studio 3D viewport look) ----
 // Studio calls CGEventCreate(NULL) -> CGEventGetLocation(ev) -> CFRelease(ev) during mouse drag.
 // Returning NULL from CGEventCreate causes CFRelease(NULL) -> SIGTRAP (CFRelease.cold.1).
-static CGPoint g_rbx_virtual_cursor = { 0.0, 0.0 };
-
-void rbxport_set_virtual_cursor(double x, double y) {
-    g_rbx_virtual_cursor = CGPointMake(x, y);
-}
-
+// Use pure CFDataRef so calls from C++ threads without an autorelease pool never leak.
 const void *shim_CGEventCreate(const void *source) __asm__("_CGEventCreate");
 const void *shim_CGEventCreate(const void *source) {
     (void)source;
-    CGPoint pt = g_rbx_virtual_cursor;
-    return CFBridgingRetain(@[ @(pt.x), @(pt.y) ]);
+    CGPoint pt = read_virtual_cursor();
+    return CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&pt, sizeof(pt));
 }
 
 CGPoint shim_CGEventGetLocation(const void *event) __asm__("_CGEventGetLocation");
 CGPoint shim_CGEventGetLocation(const void *event) {
-    if (event && CFGetTypeID(event) == CFArrayGetTypeID()) {
-        NSArray *arr = (__bridge NSArray *)event;
-        if (arr.count >= 2) {
-            return CGPointMake([arr[0] doubleValue], [arr[1] doubleValue]);
-        }
+    if (event && CFGetTypeID(event) == CFDataGetTypeID() &&
+        CFDataGetLength((CFDataRef)event) == (CFIndex)sizeof(CGPoint)) {
+        CGPoint pt;
+        CFDataGetBytes((CFDataRef)event, CFRangeMake(0, sizeof(pt)), (UInt8 *)&pt);
+        return pt;
     }
-    return g_rbx_virtual_cursor;
+    return read_virtual_cursor();
 }
 
 const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType, CGPoint mouseCursorPosition, uint32_t mouseButton)
     __asm__("_CGEventCreateMouseEvent");
 const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType, CGPoint mouseCursorPosition, uint32_t mouseButton) {
     (void)source; (void)mouseType; (void)mouseButton;
-    return CFBridgingRetain(@[ @(mouseCursorPosition.x), @(mouseCursorPosition.y) ]);
+    return CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&mouseCursorPosition, sizeof(mouseCursorPosition));
+}
+
+int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) __asm__("_CGEventGetIntegerValueField");
+int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) {
+    (void)event; (void)field;
+    return 0;
+}
+
+bool shim_CGEventSourceKeyState(int32_t stateID, uint16_t key) __asm__("_CGEventSourceKeyState");
+bool shim_CGEventSourceKeyState(int32_t stateID, uint16_t key) {
+    (void)stateID; (void)key;
+    return false;
 }
 
 int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) __asm__("_CGWarpMouseCursorPosition");
 int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) {
-    SHIM_ONCE("CGWarpMouseCursorPosition");
-    g_rbx_virtual_cursor = newCursorPosition;
+    static int logged = 0;
+    if (logged++ < 6) shim_log("CGWarpMouseCursorPosition(%.1f, %.1f)", newCursorPosition.x, newCursorPosition.y);
+    rbxport_set_virtual_cursor(newCursorPosition.x, newCursorPosition.y);
     return 0;
 }
 
@@ -1764,14 +1929,63 @@ int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) __asm__
 int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) {
     (void)display;
     SHIM_ONCE("CGDisplayMoveCursorToPoint");
-    g_rbx_virtual_cursor = point;
+    rbxport_set_virtual_cursor(point.x, point.y);
     return 0;
 }
 
 int32_t shim_CGAssociateMouseAndMouseCursorPosition(bool connected) __asm__("_CGAssociateMouseAndMouseCursorPosition");
 int32_t shim_CGAssociateMouseAndMouseCursorPosition(bool connected) {
-    (void)connected;
-    SHIM_ONCE("CGAssociateMouseAndMouseCursorPosition");
+    static int logged = 0;
+    if (logged++ < 6) shim_log("CGAssociateMouseAndMouseCursorPosition(%d)", connected ? 1 : 0);
+    return 0;
+}
+
+uint32_t shim_CGMainDisplayID(void) __asm__("_CGMainDisplayID");
+uint32_t shim_CGMainDisplayID(void) {
+    SHIM_ONCE("CGMainDisplayID");
+    return 1;
+}
+
+uint32_t shim_CGDisplayIDToOpenGLDisplayMask(uint32_t display) __asm__("_CGDisplayIDToOpenGLDisplayMask");
+uint32_t shim_CGDisplayIDToOpenGLDisplayMask(uint32_t display) {
+    (void)display;
+    return 1;
+}
+
+CGRect shim_CGDisplayBounds(uint32_t display) __asm__("_CGDisplayBounds");
+CGRect shim_CGDisplayBounds(uint32_t display) {
+    (void)display;
+    SHIM_ONCE("CGDisplayBounds");
+    CGRect b = CGRectMake(0.0, 0.0, 1024.0, 768.0);
+    Class scrCls = objc_getClass("UIScreen");
+    if (scrCls) {
+        id scr = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
+        if (scr) {
+            b = ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
+        }
+    }
+    const char *sf = getenv("QT_SCALE_FACTOR");
+    double scale = sf ? atof(sf) : 1.0;
+    if (scale >= 0.25 && scale <= 4.0 && b.size.width > 0.0 && b.size.height > 0.0) {
+        b.size.width /= scale;
+        b.size.height /= scale;
+    }
+    return b;
+}
+
+CGSize shim_CGDisplayScreenSize(uint32_t display) __asm__("_CGDisplayScreenSize");
+CGSize shim_CGDisplayScreenSize(uint32_t display) {
+    (void)display;
+    SHIM_ONCE("CGDisplayScreenSize");
+    return CGSizeMake(160.0, 80.0);
+}
+
+int32_t shim_CGGetOnlineDisplayList(uint32_t maxDisplays, uint32_t *onlineDisplays, uint32_t *displayCount)
+    __asm__("_CGGetOnlineDisplayList");
+int32_t shim_CGGetOnlineDisplayList(uint32_t maxDisplays, uint32_t *onlineDisplays, uint32_t *displayCount) {
+    SHIM_ONCE("CGGetOnlineDisplayList");
+    if (onlineDisplays && maxDisplays >= 1) onlineDisplays[0] = 1;
+    if (displayCount) *displayCount = (!onlineDisplays || maxDisplays >= 1) ? 1 : 0;
     return 0;
 }
 
