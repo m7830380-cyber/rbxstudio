@@ -325,8 +325,22 @@ static bool rbx_consume_cursor_warp(double *gx, double *gy) {
     return fn ? fn(gx, gy) : false;
 }
 
+static void rbx_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
+                                       double dx, double dy,
+                                       NSInteger buttonNumber, uint64_t mods) {
+    static void (*fn)(uint64_t, double, double, double, double, NSInteger, uint64_t) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (void (*)(uint64_t, double, double, double, double, NSInteger, uint64_t))
+            dlsym(RTLD_DEFAULT, "rbxport_dispatch_nsevent_mouse");
+    }
+    if (fn) fn(nsType, gx, gy, dx, dy, buttonNumber, mods);
+}
+
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
-                           Qt::MouseButton btn, Qt::MouseButtons buttons) {
+                           Qt::MouseButton btn, Qt::MouseButtons buttons,
+                           double dx = 0.0, double dy = 0.0) {
     rbx_update_pressed_buttons(buttons);
     if (!w || !w->isVisible()) return;
 
@@ -379,6 +393,30 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
     QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
                                              Qt::NoModifier, Qt::MouseEventNotSynthesized);
     QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::AllEvents);
+
+    // Also deliver synthetic AppKit NSEvent to Studio's registered NSEvent local monitors
+    // (RobloxStudioCore uses +[NSEvent addLocalMonitorForEventsMatchingMask:handler:] with
+    // [event deltaX]/[event deltaY]/[event CGEvent] for 3D viewport camera look/pan).
+    uint64_t nsType = 0;
+    NSInteger btnNum = 0;
+    if (type == QEvent::MouseButtonPress) {
+        if (btn == Qt::RightButton)       { nsType = 3;  btnNum = 1; } // NSEventTypeRightMouseDown
+        else if (btn == Qt::MiddleButton) { nsType = 25; btnNum = 2; } // NSEventTypeOtherMouseDown
+        else if (btn == Qt::LeftButton)   { nsType = 1;  btnNum = 0; } // NSEventTypeLeftMouseDown
+    } else if (type == QEvent::MouseButtonRelease) {
+        if (btn == Qt::RightButton)       { nsType = 4;  btnNum = 1; } // NSEventTypeRightMouseUp
+        else if (btn == Qt::MiddleButton) { nsType = 26; btnNum = 2; } // NSEventTypeOtherMouseUp
+        else if (btn == Qt::LeftButton)   { nsType = 2;  btnNum = 0; } // NSEventTypeLeftMouseUp
+    } else if (type == QEvent::MouseMove) {
+        if (buttons & Qt::RightButton)       { nsType = 7;  btnNum = 1; } // NSEventTypeRightMouseDragged
+        else if (buttons & Qt::MiddleButton) { nsType = 27; btnNum = 2; } // NSEventTypeOtherMouseDragged
+        else if (buttons & Qt::LeftButton)   { nsType = 6;  btnNum = 0; } // NSEventTypeLeftMouseDragged
+        else                                 { nsType = 5;  btnNum = 0; } // NSEventTypeMouseMoved
+    }
+    if (nsType != 0) {
+        uint64_t nmods = g_shift_held ? 0x020000ULL : 0ULL;
+        rbx_dispatch_nsevent_mouse(nsType, global.x(), global.y(), dx, dy, btnNum, nmods);
+    }
 }
 
 static void rbx_send_wheel(int deltaY) {
@@ -611,7 +649,7 @@ static void rbx_send_wheel(int deltaY) {
     }
     _virtualPos = QPointF(nx, ny);
     rbx_update_mouse_delta(dx, dy);
-    rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, self.activeBtn);
+    rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, self.activeBtn, dx, dy);
 }
 
 - (void)endLook {

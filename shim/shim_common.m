@@ -697,6 +697,19 @@ static id nscolor_black(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 1.0);
 static id nscolor_white1(id self, SEL _cmd) { return ui_rgba(1.0, 1.0, 1.0, 1.0); }
 static id nscolor_clear(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 0.0); }
 static id nscolor_gray(id self, SEL _cmd) { return ui_rgba(0.5, 0.5, 0.5, 1.0); }
+static id nscolor_light_gray(id self, SEL _cmd) { return ui_rgba(0.75, 0.75, 0.75, 1.0); }
+static id nscolor_dark_gray(id self, SEL _cmd) { return ui_rgba(0.33, 0.33, 0.33, 1.0); }
+static id nscolor_window_bg(id self, SEL _cmd) { return ui_rgba(0.925, 0.929, 0.941, 1.0); }
+static id nscolor_separator(id self, SEL _cmd) { return ui_rgba(0.82, 0.82, 0.84, 1.0); }
+static id nscolor_label(id self, SEL _cmd) { return ui_rgba(0.12, 0.12, 0.14, 1.0); }
+static id nscolor_secondary_label(id self, SEL _cmd) { return ui_rgba(0.45, 0.45, 0.48, 1.0); }
+static id nscolor_accent(id self, SEL _cmd) { return ui_rgba(0.0, 0.48, 1.0, 1.0); }
+static id nscolor_red(id self, SEL _cmd) { return ui_rgba(1.0, 0.0, 0.0, 1.0); }
+static id nscolor_green(id self, SEL _cmd) { return ui_rgba(0.0, 1.0, 0.0, 1.0); }
+static id nscolor_yellow(id self, SEL _cmd) { return ui_rgba(1.0, 1.0, 0.0, 1.0); }
+static id nscolor_alt_bgs(id self, SEL _cmd) {
+    return @[ ui_rgba(1.0, 1.0, 1.0, 1.0), ui_rgba(0.96, 0.96, 0.97, 1.0) ];
+}
 static id uicolor_self(id self, SEL _cmd, id unused) { (void)_cmd; (void)unused; return self; }
 static void uicolor_rgba_comps(id self, double *r, double *g, double *b, double *a) {
     *r = *g = *b = 0.0; *a = 1.0;
@@ -729,6 +742,41 @@ static void hook_nscolor_class(Class c) {
     class_replaceMethod(meta, sel_registerName("whiteColor"), (IMP)nscolor_white1, "@@:");
     class_replaceMethod(meta, sel_registerName("clearColor"), (IMP)nscolor_clear, "@@:");
     class_replaceMethod(meta, sel_registerName("grayColor"), (IMP)nscolor_gray, "@@:");
+    class_replaceMethod(meta, sel_registerName("lightGrayColor"), (IMP)nscolor_light_gray, "@@:");
+    class_replaceMethod(meta, sel_registerName("darkGrayColor"), (IMP)nscolor_dark_gray, "@@:");
+    class_replaceMethod(meta, sel_registerName("redColor"), (IMP)nscolor_red, "@@:");
+    class_replaceMethod(meta, sel_registerName("greenColor"), (IMP)nscolor_green, "@@:");
+    class_replaceMethod(meta, sel_registerName("blueColor"), (IMP)nscolor_accent, "@@:");
+    class_replaceMethod(meta, sel_registerName("yellowColor"), (IMP)nscolor_yellow, "@@:");
+    const char *bg_sels[] = {
+        "windowBackgroundColor", "controlBackgroundColor", "underPageBackgroundColor",
+        "controlColor", "headerColor", "windowFrameColor"
+    };
+    for (size_t i = 0; i < sizeof bg_sels / sizeof *bg_sels; i++)
+        class_replaceMethod(meta, sel_registerName(bg_sels[i]), (IMP)nscolor_window_bg, "@@:");
+    class_replaceMethod(meta, sel_registerName("textBackgroundColor"), (IMP)nscolor_white1, "@@:");
+    class_replaceMethod(meta, sel_registerName("separatorColor"), (IMP)nscolor_separator, "@@:");
+    class_replaceMethod(meta, sel_registerName("gridColor"), (IMP)nscolor_separator, "@@:");
+    class_replaceMethod(meta, sel_registerName("shadowColor"), (IMP)nscolor_black, "@@:");
+    class_replaceMethod(meta, sel_registerName("highlightColor"), (IMP)nscolor_white1, "@@:");
+    const char *lbl_sels[] = {
+        "labelColor", "textColor", "controlTextColor", "headerTextColor", "windowFrameTextColor"
+    };
+    for (size_t i = 0; i < sizeof lbl_sels / sizeof *lbl_sels; i++)
+        class_replaceMethod(meta, sel_registerName(lbl_sels[i]), (IMP)nscolor_label, "@@:");
+    const char *sec_sels[] = {
+        "secondaryLabelColor", "tertiaryLabelColor", "quaternaryLabelColor",
+        "disabledControlTextColor", "placeholderTextColor"
+    };
+    for (size_t i = 0; i < sizeof sec_sels / sizeof *sec_sels; i++)
+        class_replaceMethod(meta, sel_registerName(sec_sels[i]), (IMP)nscolor_secondary_label, "@@:");
+    const char *acc_sels[] = {
+        "controlAccentColor", "selectedControlColor", "selectedTextBackgroundColor",
+        "selectedContentBackgroundColor", "systemBlueColor", "linkColor"
+    };
+    for (size_t i = 0; i < sizeof acc_sels / sizeof *acc_sels; i++)
+        class_replaceMethod(meta, sel_registerName(acc_sels[i]), (IMP)nscolor_accent, "@@:");
+    class_replaceMethod(meta, sel_registerName("alternatingContentBackgroundColors"), (IMP)nscolor_alt_bgs, "@@:");
 }
 static void hook_nscolor(void) {
     Class ui = objc_getClass("UIColor");
@@ -861,6 +909,224 @@ static double nsevent_delta_y(id self, SEL _cmd) {
 }
 static double nsevent_zero_double(id self, SEL _cmd) { return 0.0; }
 static NSInteger nsevent_zero_int(id self, SEL _cmd) { return 0; }
+static BOOL nsevent_no_bool(id self, SEL _cmd) { return NO; }
+static id nsevent_empty_str(id self, SEL _cmd) { return @""; }
+
+// Synthetic NSEvent payload + local monitor registry for Studio's macOS mouse-look handlers.
+typedef struct {
+    uint64_t type;
+    double x, y;
+    double winX, winY;
+    double dx, dy;
+    NSInteger buttonNumber;
+    NSInteger clickCount;
+    uint64_t modifierFlags;
+    double timestamp;
+} RbxSynthEventData;
+
+static const char kRbxSynthEventDataKey = 0;
+static const char kRbxSynthEventCGKey = 0;
+
+typedef id (^RbxNSEventMonitorHandler)(id event);
+
+@interface RbxNSEventMonitorEntry : NSObject
+@property (nonatomic, assign) uint64_t tokenId;
+@property (nonatomic, assign) uint64_t mask;
+@property (nonatomic, copy) RbxNSEventMonitorHandler handler;
+@end
+@implementation RbxNSEventMonitorEntry
+@end
+
+static NSMutableArray<RbxNSEventMonitorEntry *> *g_nsevent_monitors = nil;
+static uint64_t g_nsevent_next_token = 1;
+static __strong id g_current_nsevent = nil;
+static __strong id g_nsapp_singleton = nil;
+
+static bool read_synth_event(id self, RbxSynthEventData *out) {
+    if (!self || !out) return false;
+    NSData *d = objc_getAssociatedObject(self, &kRbxSynthEventDataKey);
+    if (!d || d.length != sizeof(RbxSynthEventData)) return false;
+    memcpy(out, d.bytes, sizeof(RbxSynthEventData));
+    return true;
+}
+
+static uint64_t nsevent_inst_type(id self, SEL _cmd) {
+    (void)_cmd;
+    RbxSynthEventData d;
+    return read_synth_event(self, &d) ? d.type : 0;
+}
+static double nsevent_inst_delta_x(id self, SEL _cmd) {
+    RbxSynthEventData d;
+    if (read_synth_event(self, &d)) return d.dx;
+    return nsevent_delta_x(self, _cmd);
+}
+static double nsevent_inst_delta_y(id self, SEL _cmd) {
+    RbxSynthEventData d;
+    if (read_synth_event(self, &d)) return d.dy;
+    return nsevent_delta_y(self, _cmd);
+}
+static CGPoint nsevent_inst_location(id self, SEL _cmd) {
+    RbxSynthEventData d;
+    if (read_synth_event(self, &d)) return CGPointMake(d.winX, d.winY);
+    return nsevent_mouse_location(self, _cmd);
+}
+static NSInteger nsevent_inst_button_number(id self, SEL _cmd) {
+    (void)_cmd;
+    RbxSynthEventData d;
+    return read_synth_event(self, &d) ? d.buttonNumber : 0;
+}
+static NSInteger nsevent_inst_click_count(id self, SEL _cmd) {
+    (void)_cmd;
+    RbxSynthEventData d;
+    return read_synth_event(self, &d) ? d.clickCount : 1;
+}
+static NSUInteger nsevent_inst_modifier_flags(id self, SEL _cmd) {
+    RbxSynthEventData d;
+    if (read_synth_event(self, &d)) return (NSUInteger)d.modifierFlags;
+    return nsevent_modifier_flags(self, _cmd);
+}
+static double nsevent_inst_timestamp(id self, SEL _cmd) {
+    (void)_cmd;
+    RbxSynthEventData d;
+    if (read_synth_event(self, &d)) return d.timestamp;
+    return [[NSProcessInfo processInfo] systemUptime];
+}
+static NSInteger nsevent_inst_window_number(id self, SEL _cmd) {
+    (void)_cmd;
+    return 1;
+}
+static id nsevent_inst_window(id self, SEL _cmd) {
+    (void)_cmd;
+    Class appCls = objc_getClass("UIApplication");
+    if (!appCls) return nil;
+    id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+    return app ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("keyWindow")) : nil;
+}
+static const void *nsevent_inst_cgevent(id self, SEL _cmd) {
+    (void)_cmd;
+    NSData *cg = objc_getAssociatedObject(self, &kRbxSynthEventCGKey);
+    if (cg) return (__bridge const void *)cg;
+    RbxSynthEventData d;
+    CGPoint pt = read_synth_event(self, &d) ? CGPointMake(d.x, d.y) : read_virtual_cursor();
+    NSData *newCg = [NSData dataWithBytes:&pt length:sizeof(pt)];
+    if (self && newCg) {
+        objc_setAssociatedObject(self, &kRbxSynthEventCGKey, newCg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return (__bridge const void *)newCg;
+}
+
+static id nsevent_add_local_monitor(id self, SEL _cmd, uint64_t mask, id handler) {
+    (void)self; (void)_cmd;
+    if (!handler) return nil;
+    RbxNSEventMonitorEntry *entry = [RbxNSEventMonitorEntry new];
+    entry.mask = mask;
+    entry.handler = (RbxNSEventMonitorHandler)handler;
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (!g_nsevent_monitors) g_nsevent_monitors = [NSMutableArray new];
+    entry.tokenId = g_nsevent_next_token++;
+    [g_nsevent_monitors addObject:entry];
+    NSUInteger count = g_nsevent_monitors.count;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    shim_log("NSEvent addLocalMonitorForEventsMatchingMask:0x%llx -> token=%llu (total=%lu)",
+             (unsigned long long)mask, (unsigned long long)entry.tokenId, (unsigned long)count);
+    return @(entry.tokenId);
+}
+
+static void nsevent_remove_monitor(id self, SEL _cmd, id token) {
+    (void)self; (void)_cmd;
+    if (!token || ![token isKindOfClass:[NSNumber class]]) return;
+    uint64_t tid = [(NSNumber *)token unsignedLongLongValue];
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (g_nsevent_monitors) {
+        for (NSUInteger i = g_nsevent_monitors.count; i > 0; i--) {
+            if (g_nsevent_monitors[i - 1].tokenId == tid) {
+                [g_nsevent_monitors removeObjectAtIndex:i - 1];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_cursor_lock);
+    shim_log("NSEvent removeMonitor: token=%llu", (unsigned long long)tid);
+}
+
+void rbxport_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
+                                    double dx, double dy,
+                                    NSInteger buttonNumber, uint64_t mods) {
+    if (nsType >= 64) return;
+    uint64_t bit = (1ULL << nsType);
+    NSMutableArray<RbxNSEventMonitorHandler> *matched = nil;
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (g_nsevent_monitors.count > 0) {
+        matched = [NSMutableArray arrayWithCapacity:g_nsevent_monitors.count];
+        for (RbxNSEventMonitorEntry *e in g_nsevent_monitors) {
+            if ((e.mask & bit) != 0 && e.handler) {
+                [matched addObject:e.handler];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_cursor_lock);
+    if (!matched || matched.count == 0) return;
+
+    Class evCls = objc_getClass("NSEvent");
+    if (!evCls) return;
+    id ev = [[evCls alloc] init];
+    if (!ev) return;
+
+    // Compute bottom-left Y for NSEvent.locationInWindow.
+    double h = 768.0;
+    Class scrCls = objc_getClass("UIScreen");
+    if (scrCls) {
+        id scr = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
+        if (scr) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
+            if (b.size.height > 0.0) h = b.size.height;
+        }
+    }
+    const char *sf = getenv("QT_SCALE_FACTOR");
+    double scale = sf ? atof(sf) : 1.0;
+    if (scale >= 0.25 && scale <= 4.0 && h > 0.0) h /= scale;
+
+    RbxSynthEventData d;
+    d.type = nsType;
+    d.x = gx;
+    d.y = gy;
+    d.winX = gx;
+    d.winY = h - gy;
+    d.dx = dx;
+    d.dy = dy;
+    d.buttonNumber = buttonNumber;
+    d.clickCount = 1;
+    d.modifierFlags = mods;
+    d.timestamp = [[NSProcessInfo processInfo] systemUptime];
+    objc_setAssociatedObject(ev, &kRbxSynthEventDataKey,
+                             [NSData dataWithBytes:&d length:sizeof(d)],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    static int logged = 0;
+    if (logged++ < 12) {
+        shim_log("NSEvent dispatch type=%llu pos=(%.1f,%.1f) delta=(%.1f,%.1f) btn=%ld monitors=%lu",
+                 (unsigned long long)nsType, gx, gy, dx, dy, (long)buttonNumber, (unsigned long)matched.count);
+    }
+
+    id prev = g_current_nsevent;
+    g_current_nsevent = ev;
+    for (RbxNSEventMonitorHandler hdl in matched) {
+        id res = hdl(ev);
+        if (!res) break;
+        ev = res;
+    }
+    g_current_nsevent = prev;
+}
+
+static id nsapp_shared(id self, SEL _cmd) {
+    (void)_cmd;
+    if (!g_nsapp_singleton && self) g_nsapp_singleton = [[(Class)self alloc] init];
+    return g_nsapp_singleton;
+}
+static id nsapp_current_event(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return g_current_nsevent;
+}
+
 static void hook_nsevent_class(Class c) {
     if (!c) return;
     Class meta = object_getClass((id)c);
@@ -870,15 +1136,25 @@ static void hook_nsevent_class(Class c) {
     class_replaceMethod(meta, sel_registerName("keyRepeatInterval"), (IMP)nsevent_key_repeat_interval, "d@:");
     class_replaceMethod(meta, sel_registerName("mouseLocation"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
     class_replaceMethod(meta, sel_registerName("modifierFlags"), (IMP)nsevent_modifier_flags, "Q@:");
-    class_replaceMethod(c, sel_registerName("locationInWindow"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
-    class_replaceMethod(c, sel_registerName("deltaX"), (IMP)nsevent_delta_x, "d@:");
-    class_replaceMethod(c, sel_registerName("deltaY"), (IMP)nsevent_delta_y, "d@:");
+    class_replaceMethod(meta, sel_registerName("addLocalMonitorForEventsMatchingMask:handler:"), (IMP)nsevent_add_local_monitor, "@@:Q@?");
+    class_replaceMethod(meta, sel_registerName("removeMonitor:"), (IMP)nsevent_remove_monitor, "v@:@");
+    class_replaceMethod(c, sel_registerName("type"), (IMP)nsevent_inst_type, "Q@:");
+    class_replaceMethod(c, sel_registerName("subtype"), (IMP)nsevent_zero_int, "s@:");
+    class_replaceMethod(c, sel_registerName("locationInWindow"), (IMP)nsevent_inst_location, "{CGPoint=dd}@:");
+    class_replaceMethod(c, sel_registerName("deltaX"), (IMP)nsevent_inst_delta_x, "d@:");
+    class_replaceMethod(c, sel_registerName("deltaY"), (IMP)nsevent_inst_delta_y, "d@:");
     class_replaceMethod(c, sel_registerName("deltaZ"), (IMP)nsevent_zero_double, "d@:");
     class_replaceMethod(c, sel_registerName("scrollingDeltaX"), (IMP)nsevent_zero_double, "d@:");
     class_replaceMethod(c, sel_registerName("scrollingDeltaY"), (IMP)nsevent_zero_double, "d@:");
-    class_replaceMethod(c, sel_registerName("timestamp"), (IMP)nsevent_zero_double, "d@:");
-    class_replaceMethod(c, sel_registerName("modifierFlags"), (IMP)nsevent_modifier_flags, "Q@:");
-    class_replaceMethod(c, sel_registerName("windowNumber"), (IMP)nsevent_zero_int, "q@:");
+    class_replaceMethod(c, sel_registerName("timestamp"), (IMP)nsevent_inst_timestamp, "d@:");
+    class_replaceMethod(c, sel_registerName("modifierFlags"), (IMP)nsevent_inst_modifier_flags, "Q@:");
+    class_replaceMethod(c, sel_registerName("buttonNumber"), (IMP)nsevent_inst_button_number, "q@:");
+    class_replaceMethod(c, sel_registerName("clickCount"), (IMP)nsevent_inst_click_count, "q@:");
+    class_replaceMethod(c, sel_registerName("windowNumber"), (IMP)nsevent_inst_window_number, "q@:");
+    class_replaceMethod(c, sel_registerName("window"), (IMP)nsevent_inst_window, "@@:");
+    class_replaceMethod(c, sel_registerName("CGEvent"), (IMP)nsevent_inst_cgevent, "^v@:");
+    class_replaceMethod(c, sel_registerName("charactersIgnoringModifiers"), (IMP)nsevent_empty_str, "@@:");
+    class_replaceMethod(c, sel_registerName("isARepeat"), (IMP)nsevent_no_bool, "c@:");
 }
 static void hook_nsevent(void) {
     unsigned int count = 0;
@@ -886,9 +1162,17 @@ static void hook_nsevent(void) {
     BOOL hooked = NO;
     if (list) {
         for (unsigned int i = 0; i < count; i++) {
-            if (strcmp(class_getName(list[i]), "NSEvent") == 0) {
+            const char *nm = class_getName(list[i]);
+            if (strcmp(nm, "NSEvent") == 0) {
                 hook_nsevent_class(list[i]);
                 hooked = YES;
+            } else if (strcmp(nm, "NSApplication") == 0) {
+                Class ac = list[i];
+                Class am = object_getClass((id)ac);
+                class_replaceMethod(am, sel_registerName("sharedApplication"), (IMP)nsapp_shared, "@@:");
+                class_replaceMethod(ac, sel_registerName("currentEvent"), (IMP)nsapp_current_event, "@@:");
+                class_replaceMethod(ac, sel_registerName("keyWindow"), (IMP)nsevent_inst_window, "@@:");
+                class_replaceMethod(ac, sel_registerName("mainWindow"), (IMP)nsevent_inst_window, "@@:");
             }
         }
         free(list);
@@ -1068,13 +1352,27 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
     object_setClass(self, sub);
 }
 
-// ---- Red UI (#CF1748 / rgb(207, 23, 72)) sentinel background fix ----
-// Studio's unstyled Qt docking chrome / QMainWindow backing surface renders a crimson sentinel
-// color (#CF1748) behind Metal docks on iOS. Detect and remap it to neutral Studio light-gray
-// (#ECEDF0) across CALayer.contents (QIOSBackingStore CGImage), CALayer/UIView backgroundColor,
-// and Metal render pass clearColor.
+// ---- Per-launch random debug background sentinel fix ----
+// Studio's unstyled Qt docking chrome / QMainWindow backing surface renders a per-launch random
+// solid color (e.g. #CF1748 crimson, #651AC8 purple) behind Metal docks and in tab/dock spacings.
+// Detect and cache the launch debug RGB on large frames, then remap it to neutral Studio light-gray
+// (#ECEDF0) across ALL CALayer.contents CGImages (including small tab/dock layers and narrow gaps),
+// CALayer/UIView backgroundColor, and Metal render pass clearColor.
+static _Atomic uint32_t g_cached_debug_rgb = 0; // 0 = unknown; else 0x01000000u | (r<<16) | (g<<8) | b
+
 static inline bool is_crimson_rgbf(double r, double g, double b) {
-    return (r >= 0.77 && r <= 0.85 && g >= 0.05 && g <= 0.14 && b >= 0.24 && b <= 0.33);
+    if (r >= 0.77 && r <= 0.85 && g >= 0.05 && g <= 0.14 && b >= 0.24 && b <= 0.33) return true;
+    uint32_t c = atomic_load(&g_cached_debug_rgb);
+    if (c) {
+        int tr = (int)((c >> 16) & 0xFF);
+        int tg = (int)((c >> 8) & 0xFF);
+        int tb = (int)(c & 0xFF);
+        int ir = (int)llround(r * 255.0);
+        int ig = (int)llround(g * 255.0);
+        int ib = (int)llround(b * 255.0);
+        if (abs(ir - tr) <= 6 && abs(ig - tg) <= 6 && abs(ib - tb) <= 6) return true;
+    }
+    return false;
 }
 static CGColorRef neutral_cgcolor(void) {
     static CGColorRef c;
@@ -1097,7 +1395,7 @@ static bool cgcolor_is_crimson(CGColorRef col) {
 static IMP g_orig_layer_setbg, g_orig_layer_setcontents, g_orig_view_setbg;
 static void shim_layer_setbg(id self, SEL _cmd, CGColorRef col) {
     if (cgcolor_is_crimson(col)) {
-        SHIM_ONCE("red-ui: remapped #CF1748 in CALayer.setBackgroundColor:");
+        SHIM_ONCE("red-ui: remapped debug bg in CALayer.setBackgroundColor:");
         col = neutral_cgcolor();
     }
     ((void (*)(id, SEL, CGColorRef))g_orig_layer_setbg)(self, _cmd, col);
@@ -1106,19 +1404,71 @@ static void shim_view_setbg(id self, SEL _cmd, id uicol) {
     if (uicol) {
         CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(uicol, sel_registerName("CGColor"));
         if (cgcolor_is_crimson(cg)) {
-            SHIM_ONCE("red-ui: remapped #CF1748 in UIView.setBackgroundColor:");
+            SHIM_ONCE("red-ui: remapped debug bg in UIView.setBackgroundColor:");
             uicol = ((id (*)(Class, SEL, CGColorRef))objc_msgSend)(
                 objc_getClass("UIColor"), sel_registerName("colorWithCGColor:"), neutral_cgcolor());
         }
     }
     ((void (*)(id, SEL, id))g_orig_view_setbg)(self, _cmd, uicol);
 }
-static bool is_high_sat_debug_rgb8(uint8_t r, uint8_t g, uint8_t b) {
+static bool is_debug_bg_rgb8(uint8_t r, uint8_t g, uint8_t b) {
     uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    return (mx - mn) >= 120 && mx >= 140 && mn <= 80;
+    // Exclude neutral whites/grays/blacks of Studio Light & Dark themes, but allow
+    // pastels, mid-tones, and dark saturated hues (not just neon colors).
+    return (mx - mn) >= 44;
 }
-static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
+static bool cgimage_has_rgb_fast(CGImageRef img, int tr, int tg, int tb) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    if (w == 0 || h == 0) return false;
+    if (CGImageGetBitsPerComponent(img) == 8 && CGImageGetBitsPerPixel(img) == 32) {
+        CGDataProviderRef dp = CGImageGetDataProvider(img);
+        CFDataRef data = dp ? CGDataProviderCopyData(dp) : NULL;
+        if (data) {
+            const uint8_t *bytes = CFDataGetBytePtr(data);
+            size_t len = (size_t)CFDataGetLength(data);
+            size_t bpr = CGImageGetBytesPerRow(img);
+            CGBitmapInfo bi = CGImageGetBitmapInfo(img);
+            uint32_t order = bi & kCGBitmapByteOrderMask;
+            uint32_t alpha = bi & kCGBitmapAlphaInfoMask;
+            // Determine R, G, B byte offsets within each 4-byte pixel.
+            int ro = 0, go = 1, bo = 2;
+            if (order == kCGBitmapByteOrder32Little) {
+                if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
+                    bo = 0; go = 1; ro = 2; // BGRA (QImage::toCGImage standard)
+                } else {
+                    ro = 3; go = 2; bo = 1; // ABGR
+                }
+            } else {
+                if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
+                    ro = 1; go = 2; bo = 3; // ARGB
+                } else {
+                    ro = 0; go = 1; bo = 2; // RGBA
+                }
+            }
+            bool found = false;
+            // Stride 2 in X and Y hits any >=2px tab/dock gap in <0.2ms on ARM64.
+            size_t stepY = (h >= 32) ? 2 : 1;
+            size_t stepX = (w >= 32) ? 2 : 1;
+            for (size_t y = 0; y < h && !found; y += stepY) {
+                size_t rowOff = y * bpr;
+                if (rowOff + w * 4 > len) break;
+                const uint8_t *row = bytes + rowOff;
+                for (size_t x = 0; x < w; x += stepX) {
+                    const uint8_t *p = row + x * 4;
+                    if (abs((int)p[ro] - tr) <= 6 && abs((int)p[go] - tg) <= 6 && abs((int)p[bo] - tb) <= 6) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            CFRelease(data);
+            return found;
+        }
+    }
+    return true; // Unknown pixel layout: let CGBitmapContext path check/remap.
+}
+static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
     if (w == 0 || h == 0) return NULL;
     static CGColorSpaceRef cs;
@@ -1126,47 +1476,67 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
     dispatch_once(&csOnce, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
     const CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
 
-    // Format-agnostic O(1) 12x12 probe via CGBitmapContext.
-    enum { P = 12, PN = P * P };
-    uint32_t probe[PN];
-    memset(probe, 0, sizeof(probe));
-    CGContextRef pctx = CGBitmapContextCreate(probe, P, P, 8, P * 4, cs, bi);
-    if (!pctx) return NULL;
-    CGContextSetInterpolationQuality(pctx, kCGInterpolationNone);
-    CGContextSetBlendMode(pctx, kCGBlendModeCopy);
-    CGContextDrawImage(pctx, CGRectMake(0, 0, P, P), img);
-    CGContextRelease(pctx);
-
-    int bestCnt = 0;
+    uint32_t cached = atomic_load(&g_cached_debug_rgb);
     uint8_t tr = 0, tg = 0, tb = 0;
-    for (int i = 0; i < PN; i++) {
-        uint32_t v = probe[i];
-        uint8_t b = (uint8_t)(v & 0xFF);
-        uint8_t g = (uint8_t)((v >> 8) & 0xFF);
-        uint8_t r = (uint8_t)((v >> 16) & 0xFF);
-        if (!is_high_sat_debug_rgb8(r, g, b)) continue;
-        int cnt = 0;
-        for (int j = 0; j < PN; j++) {
-            uint32_t vj = probe[j];
-            int bj = (int)(vj & 0xFF);
-            int gj = (int)((vj >> 8) & 0xFF);
-            int rj = (int)((vj >> 16) & 0xFF);
-            if (abs(rj - (int)r) <= 4 && abs(gj - (int)g) <= 4 && abs(bj - (int)b) <= 4) cnt++;
-        }
-        if (cnt > bestCnt) {
-            bestCnt = cnt;
-            tr = r; tg = g; tb = b;
-        }
-    }
-    if (bestCnt < 18) return NULL;
+    bool justDetected = false;
 
-    {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            shim_log("red-ui: remapping solid debug bg rgb(%u,%u,%u) (hits=%d/%d) -> #ECEDF0 in %zux%zu CGImage",
-                     tr, tg, tb, bestCnt, PN, w, h);
+    if (cached != 0) {
+        tr = (uint8_t)((cached >> 16) & 0xFF);
+        tg = (uint8_t)((cached >> 8) & 0xFF);
+        tb = (uint8_t)(cached & 0xFF);
+        if (!cgimage_has_rgb_fast(img, (int)tr, (int)tg, (int)tb)) return NULL;
+    } else if (allowDetect) {
+        // Format-agnostic O(1) 16x16 probe via CGBitmapContext to detect the launch debug color.
+        enum { P = 16, PN = P * P };
+        uint32_t probe[PN];
+        memset(probe, 0, sizeof(probe));
+        CGContextRef pctx = CGBitmapContextCreate(probe, P, P, 8, P * 4, cs, bi);
+        if (!pctx) return NULL;
+        CGContextSetInterpolationQuality(pctx, kCGInterpolationNone);
+        CGContextSetBlendMode(pctx, kCGBlendModeCopy);
+        CGContextDrawImage(pctx, CGRectMake(0, 0, P, P), img);
+        CGContextRelease(pctx);
+
+        int bestCnt = 0;
+        int bestQuads = 0;
+        for (int i = 0; i < PN; i++) {
+            uint32_t v = probe[i];
+            uint8_t b = (uint8_t)(v & 0xFF);
+            uint8_t g = (uint8_t)((v >> 8) & 0xFF);
+            uint8_t r = (uint8_t)((v >> 16) & 0xFF);
+            if (!is_debug_bg_rgb8(r, g, b)) continue;
+            int cnt = 0;
+            unsigned qmask = 0;
+            for (int j = 0; j < PN; j++) {
+                uint32_t vj = probe[j];
+                int bj = (int)(vj & 0xFF);
+                int gj = (int)((vj >> 8) & 0xFF);
+                int rj = (int)((vj >> 16) & 0xFF);
+                if (abs(rj - (int)r) <= 4 && abs(gj - (int)g) <= 4 && abs(bj - (int)b) <= 4) {
+                    cnt++;
+                    int qx = (j % P) >= (P / 2) ? 1 : 0;
+                    int qy = (j / P) >= (P / 2) ? 2 : 0;
+                    qmask |= (1u << (qx | qy));
+                }
+            }
+            int quads = __builtin_popcount(qmask);
+            if (cnt > bestCnt) {
+                bestCnt = cnt;
+                bestQuads = quads;
+                tr = r; tg = g; tb = b;
+            }
         }
+        // Accept if it covers >= ~5.5% (14/256) OR appears across >= 2 quadrants with >= 6 hits
+        // (e.g. narrow top & bottom tab/dock spacings).
+        if (bestCnt < 14 && !(bestCnt >= 6 && bestQuads >= 2)) return NULL;
+
+        uint32_t packed = 0x01000000u | ((uint32_t)tr << 16) | ((uint32_t)tg << 8) | (uint32_t)tb;
+        atomic_store(&g_cached_debug_rgb, packed);
+        justDetected = true;
+        shim_log("red-ui: cached launch debug bg rgb(%u,%u,%u) (hits=%d/%d quads=%d) -> #ECEDF0 in %zux%zu CGImage",
+                 tr, tg, tb, bestCnt, PN, bestQuads, w, h);
+    } else {
+        return NULL;
     }
 
     CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
@@ -1176,6 +1546,7 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
     uint32_t *px = (uint32_t *)CGBitmapContextGetData(ctx);
     if (!px) { CGContextRelease(ctx); return NULL; }
     const size_t total = w * h;
+    bool changed = justDetected;
     for (size_t i = 0; i < total; i++) {
         uint32_t v = px[i];
         int b = (int)(v & 0xFF);
@@ -1183,7 +1554,12 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img) {
         int r = (int)((v >> 16) & 0xFF);
         if (abs(r - (int)tr) <= 6 && abs(g - (int)tg) <= 6 && abs(b - (int)tb) <= 6) {
             px[i] = (v & 0xFF000000u) | 0x00ECEDF0u;
+            changed = true;
         }
+    }
+    if (!changed) {
+        CGContextRelease(ctx);
+        return NULL;
     }
     CGImageRef out = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
@@ -1211,10 +1587,11 @@ static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
         if (isCG) {
             size_t w = CGImageGetWidth((__bridge CGImageRef)contents);
             size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
+            bool hasCached = (atomic_load(&g_cached_debug_rgb) != 0);
             CGRect lb = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
-            bool largeLayer = (lb.size.width >= 200.0 && lb.size.height >= 150.0);
-            if (largeLayer || (w >= 300 && h >= 200)) {
-                CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents);
+            bool largeLayer = (lb.size.width >= 200.0 && lb.size.height >= 150.0) || (w >= 200 && h >= 150);
+            if ((hasCached && w >= 16 && h >= 16) || largeLayer) {
+                CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents, largeLayer);
                 if (fixed) {
                     ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
                     CGImageRelease(fixed);
