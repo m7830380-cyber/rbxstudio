@@ -55,14 +55,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restore ldid
+        id: ldidcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ldid-cache
+          key: ldid-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install ldid
+        if: steps.ldidcache.outputs.cache-hit != 'true'
         run: |
           if ! command -v ldid >/dev/null 2>&1; then
             brew unlink openssl@1.1 2>/dev/null || true
             brew install ldid || true
             brew link --overwrite openssl@3 libplist ldid 2>/dev/null || true
           fi
-          command -v ldid
+          bin=$(command -v ldid)
+          mkdir -p ~/ldid-cache/bin
+          cp -f "$bin" ~/ldid-cache/bin/ldid
+          chmod +x ~/ldid-cache/bin/ldid
+          # Bundle any Homebrew dylibs (openssl/libplist) so ldid is self-contained in cache
+          for lib in $(otool -L ~/ldid-cache/bin/ldid | awk 'NR>1 {print $1}' | grep -E '^/(usr/local|opt/homebrew)/'); do
+            base=$(basename "$lib")
+            cp -fL "$lib" ~/ldid-cache/bin/"$base"
+            chmod 755 ~/ldid-cache/bin/"$base"
+            install_name_tool -change "$lib" "@executable_path/$base" ~/ldid-cache/bin/ldid
+          done
+          for d in ~/ldid-cache/bin/*.dylib; do
+            [ -e "$d" ] || continue
+            for sub in $(otool -L "$d" | awk 'NR>1 {print $1}' | grep -E '^/(usr/local|opt/homebrew)/'); do
+              sbase=$(basename "$sub")
+              if [ ! -e ~/ldid-cache/bin/"$sbase" ]; then
+                cp -fL "$sub" ~/ldid-cache/bin/"$sbase"
+                chmod 755 ~/ldid-cache/bin/"$sbase"
+              fi
+              install_name_tool -change "$sub" "@loader_path/$sbase" "$d"
+            done
+            codesign -f -s - "$d" 2>/dev/null || true
+          done
+          codesign -f -s - ~/ldid-cache/bin/ldid 2>/dev/null || true
+
+      - name: Save ldid
+        if: steps.ldidcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ldid-cache
+          key: ${{ steps.ldidcache.outputs.cache-primary-key }}
+
+      - name: Add ldid to PATH
+        run: |
+          echo "$HOME/ldid-cache/bin" >> "$GITHUB_PATH"
+          "$HOME/ldid-cache/bin/ldid" 2>&1 | head -n 1 || true
 
       - name: Resolve Studio version
         id: ver
@@ -117,9 +160,17 @@ jobs:
           path: ~/qt-ios
           key: ${{ steps.qtcache.outputs.cache-primary-key }}
 
-      # The phone runs iOS 16.2. Its simulator runtime is the symbol oracle for the port (anything the
-      # SDK has but iOS 16.2 lacks gets shimmed) and the device for the simulator test.
+      # The phone runs iOS 16.2. Cache its extracted symbol oracle (~3 MB JSON) so we don't
+      # re-download the 4 GB simulator runtime on every run unless simtest actually needs it.
+      - name: Restore iOS 16.2 symbol oracle
+        id: rtcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ios162-rt-cache.json
+          key: ios162-rt-cache-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install iOS 16.2 simulator runtime
+        if: steps.rtcache.outputs.cache-hit != 'true' || (inputs.simtest && runner.arch == 'ARM64')
         timeout-minutes: 25
         run: |
           if ! xcrun simctl list runtimes | grep -q "iOS 16.2"; then
@@ -140,6 +191,7 @@ jobs:
           STRICT: ${{ inputs.strict }}
           HEADLESS: ${{ inputs.headless }}
         run: |
+          export IOS_RUNTIME_CACHE_FILE="$HOME/ios162-rt-cache.json"
           flags=()
           [ "$KEEP_COCOA" = true ] && flags+=(--keep-cocoa)
           [ "$STRICT" = true ] && flags+=(--strict)
@@ -147,6 +199,13 @@ jobs:
           xcodebuild -version
           python3 tools/port.py all --zip build/studio.zip --work build/work \
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
+
+      - name: Save iOS 16.2 symbol oracle
+        if: steps.rtcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ios162-rt-cache.json
+          key: ${{ steps.rtcache.outputs.cache-primary-key }}
 
       - name: Simulator test
         if: ${{ inputs.simtest && runner.arch == 'ARM64' }}

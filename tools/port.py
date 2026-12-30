@@ -332,14 +332,29 @@ class TBD:
 # (IOS_RUNTIME_ROOT: an iOS simulator runtime's RuntimeRoot of that version), so a symbol only
 # counts as present if that runtime's binary really exports it; otherwise dyld aborts at launch.
 _RT_CACHE: dict[str, set | None] = {}
+_RT_CACHE_LOADED = False
+
+
+def _load_rt_cache():
+    global _RT_CACHE_LOADED
+    if _RT_CACHE_LOADED:
+        return
+    _RT_CACHE_LOADED = True
+    cf = os.environ.get("IOS_RUNTIME_CACHE_FILE")
+    if cf and Path(cf).is_file():
+        data = json.loads(Path(cf).read_text())
+        for k, v in data.items():
+            _RT_CACHE[k] = None if v is None else set(v)
+        log(f"runtime cache: loaded {len(_RT_CACHE)} libraries from {cf}")
 
 
 def runtime_exports(install_name: str) -> set | None:
+    _load_rt_cache()
+    if install_name in _RT_CACHE:
+        return _RT_CACHE[install_name]
     root = os.environ.get("IOS_RUNTIME_ROOT")
     if not root:
         return None
-    if install_name in _RT_CACHE:
-        return _RT_CACHE[install_name]
     f = Path(root) / install_name.lstrip("/")
     res = None
     if f.is_file():
@@ -565,6 +580,11 @@ def cmd_analyze(a):
     if os.environ.get("IOS_RUNTIME_ROOT"):
         checked = sum(1 for v in _RT_CACHE.values() if v is not None)
         log(f"runtime check: {checked}/{len(_RT_CACHE)} libraries read from {os.environ['IOS_RUNTIME_ROOT']}")
+        cf = os.environ.get("IOS_RUNTIME_CACHE_FILE")
+        if cf and _RT_CACHE:
+            Path(cf).parent.mkdir(parents=True, exist_ok=True)
+            Path(cf).write_text(json.dumps({k: None if v is None else sorted(v) for k, v in _RT_CACHE.items()}))
+            log(f"runtime cache: saved {len(_RT_CACHE)} libraries to {cf}")
     for dep, info in deps_info.items():
         info["missing"] = len(missing.get(dep, {}))
         info["shim"] = (not info["exists"]) or info["missing"] > 0
