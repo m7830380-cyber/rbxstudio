@@ -83,20 +83,24 @@ QIOSBackingStore::~QIOSBackingStore()
 void QIOSBackingStore::beginPaint(const QRegion &region)
 {
     const QImage *before = static_cast<const QImage *>(paintDevice());
-    const qint64 oldKey = (before && !before->isNull()) ? before->cacheKey() : 0;
+    const QSize oldSize = (before && !before->isNull()) ? before->size() : QSize();
+    const QImage::Format oldFmt = (before && !before->isNull()) ? before->format() : QImage::Format_Invalid;
 
     // QRasterBackingStore::resize() only records m_requestedSize; the actual QImage
     // is allocated lazily here inside QRasterBackingStore::beginPaint() via malloc()
     // without zeroing. With mimalloc reusing freed pages, any unpainted gap (tab
     // spacings, dock margins, newly resized regions) would show random heap colors
     // or static noise unless we clear freshly allocated backing images here.
+    // Check size/format rather than cacheKey(): view.layer.contents retains the
+    // previous CGImage, so copy-on-write detach changes cacheKey() on partial
+    // repaints where existing pixels must be preserved.
     QRasterBackingStore::beginPaint(region);
 
     QImage *img = static_cast<QImage *>(paintDevice());
     if (!img || img->isNull())
         return;
 
-    if (img->cacheKey() != oldKey) {
+    if (img->size() != oldSize || img->format() != oldFmt) {
         img->fill(img->hasAlphaChannel()
             ? QColor(0, 0, 0, 0)
             : QColor(255, 255, 255, 255));

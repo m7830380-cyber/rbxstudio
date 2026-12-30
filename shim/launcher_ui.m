@@ -1016,12 +1016,77 @@ static void rbx_hook_did_finish_launching(id self, SEL _cmd, NSNotification *not
         apply_launch_env(scale, mobileControls);
         rbx_launcher_log("launcher_ui: launching Studio (scale=%.2f, mobile_controls=%d)",
                          clamp_scale(scale), mobileControls ? 1 : 0);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (g_launcher_win) {
-                g_launcher_win.hidden = YES;
-                g_launcher_win.rootViewController = nil;
-                g_launcher_win = nil;
+
+        // Replace launcher UI with a lightweight loading screen instead of hiding
+        // g_launcher_win immediately (which leaves a pitch-black screen while Studio
+        // fetches startup config / loads fonts before creating its first QUIWindow).
+        if (g_launcher_win) {
+            UIViewController *loadingVC = [[UIViewController alloc] init];
+            loadingVC.view.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:1.0];
+
+            UIActivityIndicatorView *spin = nil;
+            if (@available(iOS 13.0, *)) {
+                spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+                spin.color = [UIColor whiteColor];
+            } else {
+                spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
             }
+            spin.translatesAutoresizingMaskIntoConstraints = NO;
+            [spin startAnimating];
+
+            UILabel *lbl = [[UILabel alloc] init];
+            lbl.translatesAutoresizingMaskIntoConstraints = NO;
+            lbl.text = @"Starting Roblox Studio...";
+            lbl.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
+            lbl.textColor = [UIColor whiteColor];
+            lbl.textAlignment = NSTextAlignmentCenter;
+
+            UILabel *sub = [[UILabel alloc] init];
+            sub.translatesAutoresizingMaskIntoConstraints = NO;
+            sub.text = @"Connecting to Roblox & loading assets";
+            sub.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+            sub.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+            sub.textAlignment = NSTextAlignmentCenter;
+
+            UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[spin, lbl, sub]];
+            st.translatesAutoresizingMaskIntoConstraints = NO;
+            st.axis = UILayoutConstraintAxisVertical;
+            st.alignment = UIStackViewAlignmentCenter;
+            st.spacing = 10.0;
+            [loadingVC.view addSubview:st];
+            [NSLayoutConstraint activateConstraints:@[
+                [st.centerXAnchor constraintEqualToAnchor:loadingVC.view.centerXAnchor],
+                [st.centerYAnchor constraintEqualToAnchor:loadingVC.view.centerYAnchor],
+            ]];
+
+            g_launcher_win.rootViewController = loadingVC;
+            g_launcher_win.userInteractionEnabled = NO;
+            g_launcher_win.windowLevel = UIWindowLevelNormal - 1.0;
+
+            __block id obs = nil;
+            obs = [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification
+                                                                  object:nil
+                                                                   queue:NSOperationQueue.mainQueue
+                                                              usingBlock:^(NSNotification *n) {
+                id w = n.object;
+                if (!w || w == g_launcher_win) return;
+                const char *cname = class_getName(object_getClass(w));
+                if (cname && strstr(cname, "QUIWindow")) {
+                    if (g_launcher_win) {
+                        g_launcher_win.hidden = YES;
+                        g_launcher_win.rootViewController = nil;
+                        g_launcher_win = nil;
+                    }
+                    if (obs) {
+                        [NSNotificationCenter.defaultCenter removeObserver:obs];
+                        obs = nil;
+                    }
+                }
+            }];
+        }
+
+        // Let UIKit commit one frame of the loading screen before Studio's main() runs.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (g_orig_did_finish_launching) {
                 g_orig_did_finish_launching(savedSelf, _cmd, savedNote);
             }

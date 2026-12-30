@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import "shim_common.h"
+#include <objc/message.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -290,27 +291,130 @@ SHIM_INTERPOSE(shim_getpwuid_r, getpwuid_r)
 SHIM_INTERPOSE(shim_getpwnam_r, getpwnam_r)
 
 // ---- NSAlert: macOS-only, so the generated stand-in drops its text. Log the text and who ran it,
-// and answer runModal with NSAlertFirstButtonReturn so Studio continues down its default path.
-static void alert_log_str(id self, SEL _cmd, id s) {
-    shim_log("NSAlert %s %s", sel_getName(_cmd), s ? [[s description] UTF8String] : "(nil)");
+// and present a real UIAlertController on iOS so fatal errors (e.g. "Studio is unable to connect")
+// are visible to the user instead of silently exiting on a black screen.
+static const void *kRbxAlertMsgKey = &kRbxAlertMsgKey;
+static const void *kRbxAlertInfoKey = &kRbxAlertInfoKey;
+static const void *kRbxAlertBtnsKey = &kRbxAlertBtnsKey;
+
+static void alert_set_message(id self, SEL _cmd, id s) {
+    NSString *str = s ? [s description] : nil;
+    shim_log("NSAlert %s %s", sel_getName(_cmd), str ? [str UTF8String] : "(nil)");
+    objc_setAssociatedObject(self, kRbxAlertMsgKey, str, OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+static void alert_set_informative(id self, SEL _cmd, id s) {
+    NSString *str = s ? [s description] : nil;
+    shim_log("NSAlert %s %s", sel_getName(_cmd), str ? [str UTF8String] : "(nil)");
+    objc_setAssociatedObject(self, kRbxAlertInfoKey, str, OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+static id alert_add_button(id self, SEL _cmd, id s) {
+    NSString *str = s ? [s description] : nil;
+    shim_log("NSAlert addButtonWithTitle: %s", str ? [str UTF8String] : "(nil)");
+    if (str.length > 0) {
+        NSMutableArray *btns = objc_getAssociatedObject(self, kRbxAlertBtnsKey);
+        if (!btns) {
+            btns = [NSMutableArray array];
+            objc_setAssociatedObject(self, kRbxAlertBtnsKey, btns, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [btns addObject:str];
+    }
+    return nil;
 }
 static long alert_run_modal(id self, SEL _cmd) {
+    (void)_cmd;
     shim_log("NSAlert runModal from:");
     void *frames[12];
     int count = backtrace(frames, 12);
     for (int i = 1; i < count; i++) crash_addr("  bt", (uintptr_t)frames[i]);
-    return 1000;
-}
-static id alert_add_button(id self, SEL _cmd, id s) {
-    shim_log("NSAlert addButtonWithTitle: %s", s ? [[s description] UTF8String] : "(nil)");
-    return nil;
+
+    const char *synth = getenv("RBXPORT_SYNTH_AUTH");
+    const char *direct = getenv("RBXPORT_DIRECT");
+    if ((synth && *synth == '1') || (direct && *direct == '1')) return 1000;
+
+    NSString *title = objc_getAssociatedObject(self, kRbxAlertMsgKey) ?: @"Roblox Studio";
+    NSString *info = objc_getAssociatedObject(self, kRbxAlertInfoKey);
+    NSArray *btns = objc_getAssociatedObject(self, kRbxAlertBtnsKey);
+    if (btns.count == 0) btns = @[@"OK"];
+
+    Class appCls = NSClassFromString(@"UIApplication");
+    Class winCls = NSClassFromString(@"UIWindow");
+    Class vcCls = NSClassFromString(@"UIViewController");
+    Class acCls = NSClassFromString(@"UIAlertController");
+    Class aaCls = NSClassFromString(@"UIAlertAction");
+    Class scrCls = NSClassFromString(@"UIScreen");
+    if (!appCls || !winCls || !vcCls || !acCls || !aaCls || !scrCls) return 1000;
+
+    __block long ret = 1000;
+    __block BOOL done = NO;
+    dispatch_semaphore_t sem = [NSThread isMainThread] ? nil : dispatch_semaphore_create(0);
+
+    void (^present)(void) = ^{
+        id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+        id scene = nil;
+        if (app && [app respondsToSelector:sel_registerName("connectedScenes")]) {
+            NSSet *scenes = ((NSSet *(*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes"));
+            Class wsCls = NSClassFromString(@"UIWindowScene");
+            for (id s in scenes) {
+                if (wsCls && [s isKindOfClass:wsCls]) { scene = s; break; }
+            }
+        }
+        id win = nil;
+        if (scene) {
+            win = ((id (*)(id, SEL, id))objc_msgSend)([winCls alloc], sel_registerName("initWithWindowScene:"), scene);
+        } else {
+            id scr = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
+            CGRect b = scr ? ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds")) : (CGRect){{0, 0}, {390, 844}};
+            win = ((id (*)(id, SEL, CGRect))objc_msgSend)([winCls alloc], sel_registerName("initWithFrame:"), b);
+        }
+        if (!win) {
+            done = YES;
+            if (sem) dispatch_semaphore_signal(sem);
+            return;
+        }
+        id vc = [[vcCls alloc] init];
+        ((void (*)(id, SEL, double))objc_msgSend)(win, sel_registerName("setWindowLevel:"), 1000001.0);
+        ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setRootViewController:"), vc);
+        ((void (*)(id, SEL))objc_msgSend)(win, sel_registerName("makeKeyAndVisible"));
+
+        id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
+            acCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"),
+            title, info, 1);
+        for (NSUInteger i = 0; i < btns.count; i++) {
+            NSString *bTitle = btns[i];
+            long code = 1000 + (long)i;
+            id act = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+                aaCls, sel_registerName("actionWithTitle:style:handler:"),
+                bTitle, 0, ^(id a) {
+                    (void)a;
+                    ret = code;
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
+                    ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setRootViewController:"), nil);
+                    done = YES;
+                    if (sem) dispatch_semaphore_signal(sem);
+                });
+            ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), act);
+        }
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+            vc, sel_registerName("presentViewController:animated:completion:"), ac, YES, nil);
+    };
+
+    if ([NSThread isMainThread]) {
+        present();
+        while (!done) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+    } else {
+        dispatch_async(dispatch_get_main_queue(), present);
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    }
+    return ret;
 }
 
 __attribute__((constructor)) static void rbxport_hook_alert(void) {
     Class c = objc_getClass("NSAlert");
     if (!c) return;
-    const char *strsels[] = { "setMessageText:", "setInformativeText:" };
-    for (size_t i = 0; i < 2; i++) class_addMethod(c, sel_registerName(strsels[i]), (IMP)alert_log_str, "v@:@");
+    class_addMethod(c, sel_registerName("setMessageText:"), (IMP)alert_set_message, "v@:@");
+    class_addMethod(c, sel_registerName("setInformativeText:"), (IMP)alert_set_informative, "v@:@");
     class_addMethod(c, sel_registerName("runModal"), (IMP)alert_run_modal, "q@:");
     class_addMethod(c, sel_registerName("addButtonWithTitle:"), (IMP)alert_add_button, "@@:@");
 }
