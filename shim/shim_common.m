@@ -593,6 +593,22 @@ static id nscolor_black(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 1.0);
 static id nscolor_white1(id self, SEL _cmd) { return ui_rgba(1.0, 1.0, 1.0, 1.0); }
 static id nscolor_clear(id self, SEL _cmd) { return ui_rgba(0.0, 0.0, 0.0, 0.0); }
 static id nscolor_gray(id self, SEL _cmd) { return ui_rgba(0.5, 0.5, 0.5, 1.0); }
+static id uicolor_self(id self, SEL _cmd, id unused) { (void)_cmd; (void)unused; return self; }
+static void uicolor_rgba_comps(id self, double *r, double *g, double *b, double *a) {
+    *r = *g = *b = 0.0; *a = 1.0;
+    BOOL ok = ((BOOL (*)(id, SEL, double *, double *, double *, double *))objc_msgSend)(
+        self, sel_registerName("getRed:green:blue:alpha:"), r, g, b, a);
+    if (!ok) {
+        double w = 0.0;
+        if (((BOOL (*)(id, SEL, double *, double *))objc_msgSend)(self, sel_registerName("getWhite:alpha:"), &w, a)) {
+            *r = *g = *b = w;
+        }
+    }
+}
+static double uicolor_red(id self, SEL _cmd) { (void)_cmd; double r, g, b, a; uicolor_rgba_comps(self, &r, &g, &b, &a); return r; }
+static double uicolor_green(id self, SEL _cmd) { (void)_cmd; double r, g, b, a; uicolor_rgba_comps(self, &r, &g, &b, &a); return g; }
+static double uicolor_blue(id self, SEL _cmd) { (void)_cmd; double r, g, b, a; uicolor_rgba_comps(self, &r, &g, &b, &a); return b; }
+static double uicolor_alpha(id self, SEL _cmd) { (void)_cmd; double r, g, b, a; uicolor_rgba_comps(self, &r, &g, &b, &a); return a; }
 static void hook_nscolor_class(Class c) {
     if (!c) return;
     Class meta = object_getClass((id)c);
@@ -611,6 +627,15 @@ static void hook_nscolor_class(Class c) {
     class_replaceMethod(meta, sel_registerName("grayColor"), (IMP)nscolor_gray, "@@:");
 }
 static void hook_nscolor(void) {
+    Class ui = objc_getClass("UIColor");
+    if (ui) {
+        class_addMethod(ui, sel_registerName("colorUsingColorSpace:"), (IMP)uicolor_self, "@@:@");
+        class_addMethod(ui, sel_registerName("colorUsingColorSpaceName:"), (IMP)uicolor_self, "@@:@");
+        class_addMethod(ui, sel_registerName("redComponent"), (IMP)uicolor_red, "d@:");
+        class_addMethod(ui, sel_registerName("greenComponent"), (IMP)uicolor_green, "d@:");
+        class_addMethod(ui, sel_registerName("blueComponent"), (IMP)uicolor_blue, "d@:");
+        class_addMethod(ui, sel_registerName("alphaComponent"), (IMP)uicolor_alpha, "d@:");
+    }
     unsigned int count = 0;
     Class *list = objc_copyClassList(&count);
     BOOL hooked = NO;
@@ -1557,6 +1582,29 @@ void rbxport_notify_studio_started(void) {
     atomic_store(&g_studio_started, 1);
     schedule_device_diag();
 }
+static void dismiss_diag_win(void) {
+    if (!g_diag_win) return;
+    id diag = g_diag_win;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(diag, sel_registerName("setHidden:"), YES);
+    g_diag_win = nil;
+    Class appCls = NSClassFromString(@"UIApplication");
+    id app = appCls ? ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication")) : nil;
+    NSArray *wins = app ? ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
+    id fallback = nil;
+    for (id w in wins) {
+        if (w == diag) continue;
+        BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
+        if (hidden) continue;
+        const char *cname = class_getName(object_getClass(w));
+        if (strcmp(cname, "RbxMobileControlsWindow") == 0) continue;
+        if (strstr(cname, "QUIWindow")) {
+            ((void (*)(id, SEL))objc_msgSend)(w, sel_registerName("makeKeyWindow"));
+            return;
+        }
+        fallback = w;
+    }
+    if (fallback) ((void (*)(id, SEL))objc_msgSend)(fallback, sel_registerName("makeKeyWindow"));
+}
 static void show_device_diag_now(const char *trigger) {
     if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
     if (!atomic_load(&g_studio_started)) return;
@@ -1615,17 +1663,17 @@ static void show_device_diag_now(const char *trigger) {
         id copyAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
             aaCls, sel_registerName("actionWithTitle:style:handler:"),
             @"Copy", 0, ^(id a) {
+                (void)a;
                 Class pbCls = NSClassFromString(@"UIPasteboard");
                 id pb = pbCls ? ((id (*)(Class, SEL))objc_msgSend)(pbCls, sel_registerName("generalPasteboard")) : nil;
                 if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), msg);
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(g_diag_win, sel_registerName("setHidden:"), YES);
-                g_diag_win = nil;
+                dismiss_diag_win();
             });
         id okAct = ((id (*)(Class, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
             aaCls, sel_registerName("actionWithTitle:style:handler:"),
             @"Close", 1, ^(id a) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(g_diag_win, sel_registerName("setHidden:"), YES);
-                g_diag_win = nil;
+                (void)a;
+                dismiss_diag_win();
             });
         ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), copyAct);
         ((void (*)(id, SEL, id))objc_msgSend)(ac, sel_registerName("addAction:"), okAct);
@@ -1650,8 +1698,8 @@ static void schedule_device_diag(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (g_metal_sim || getenv("RBXPORT_SYNTH_AUTH")) return;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            show_device_diag_now("6s-0frames");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            show_device_diag_now("45s-0frames");
         });
     });
 }
