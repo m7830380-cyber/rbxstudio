@@ -314,28 +314,65 @@ static void rbx_update_pressed_buttons(Qt::MouseButtons buttons) {
     fn(mask);
 }
 
+static bool rbx_consume_cursor_warp(double *gx, double *gy) {
+    static bool (*fn)(double *, double *) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (bool (*)(double *, double *))dlsym(RTLD_DEFAULT, "rbxport_consume_cursor_warp");
+    }
+    return fn ? fn(gx, gy) : false;
+}
+
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                            Qt::MouseButton btn, Qt::MouseButtons buttons) {
     rbx_update_pressed_buttons(buttons);
     if (!w || !w->isVisible()) return;
-    qreal dpr = w->devicePixelRatio();
-    if (dpr <= 0.0) dpr = 1.0;
+
+    // On iOS (libqios), QWindowSystemInterface expects native UIKit point coordinates
+    // (NOT multiplied by UIScreen.scale / devicePixelRatio!). Qt's QHighDpi::fromNativeLocalPosition
+    // divides by QHighDpiScaling::factor(w) == QT_SCALE_FACTOR, which equals view.bounds / w->size().
+    double nativeScaleX = 1.0, nativeScaleY = 1.0;
+    UIView *view = nil;
+    if (WId wid = w->winId()) {
+        UIView *v = (__bridge UIView *)(void *)wid;
+        if ([v isKindOfClass:[UIView class]] && w->width() > 0 && w->height() > 0) {
+            CGRect vb = v.bounds;
+            if (vb.size.width > 1.0 && vb.size.height > 1.0) {
+                view = v;
+                nativeScaleX = vb.size.width / (double)w->width();
+                nativeScaleY = vb.size.height / (double)w->height();
+            }
+        }
+    } else if (const char *sf = getenv("QT_SCALE_FACTOR")) {
+        double s = atof(sf);
+        if (s >= 0.25 && s <= 4.0) nativeScaleX = nativeScaleY = s;
+    }
+
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
     rbx_update_virtual_cursor(global.x(), global.y());
     QCursor::setPos(global.toPoint());
-    QPointF localPx(local.x() * dpr, local.y() * dpr);
-    QPointF globalPx(global.x() * dpr, global.y() * dpr);
+
+    QPointF localNative(local.x() * nativeScaleX, local.y() * nativeScaleY);
+    QPointF globalNative;
+    if (view && view.window) {
+        CGPoint gp = [view convertPoint:CGPointMake(localNative.x(), localNative.y()) toView:nil];
+        globalNative = QPointF(gp.x, gp.y);
+    } else {
+        globalNative = QPointF(global.x() * nativeScaleX, global.y() * nativeScaleY);
+    }
+
     if (g_mouse_log_count < 16) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
-        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) dpr=%.2f exp=%d win=%p(%s:%s)\n",
+        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) nat=(%.1f,%.1f) global=(%.1f,%.1f) ns=%.2f exp=%d win=%p(%s:%s)\n",
                 (int)type, (unsigned)btn, (unsigned)buttons,
-                local.x(), local.y(), global.x(), global.y(),
-                (double)dpr, w->isExposed() ? 1 : 0,
+                local.x(), local.y(), localNative.x(), localNative.y(),
+                global.x(), global.y(), nativeScaleX, w->isExposed() ? 1 : 0,
                 (void *)w, w->metaObject()->className(), wName.constData());
         fflush(stderr);
     }
-    QWindowSystemInterface::handleMouseEvent(w, localPx, globalPx, buttons, btn, type,
+    QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
                                              Qt::NoModifier, Qt::MouseEventNotSynthesized);
 }
 
@@ -527,6 +564,17 @@ static void rbx_send_wheel(int deltaY) {
     CGFloat dx = (pt.x - self.lastTouch.x) * sens;
     CGFloat dy = (pt.y - self.lastTouch.y) * sens;
     self.lastTouch = pt;
+    double wgx = 0.0, wgy = 0.0;
+    if (rbx_consume_cursor_warp(&wgx, &wgy)) {
+        QPointF warpedLocal = QPointF(w->mapFromGlobal(QPoint((int)llround(wgx), (int)llround(wgy))));
+        if (w->width() > 20 && w->height() > 20) {
+            if (warpedLocal.x() < 8.0) warpedLocal.setX(8.0);
+            if (warpedLocal.x() > w->width() - 8.0) warpedLocal.setX(w->width() - 8.0);
+            if (warpedLocal.y() < 8.0) warpedLocal.setY(8.0);
+            if (warpedLocal.y() > w->height() - 8.0) warpedLocal.setY(w->height() - 8.0);
+        }
+        _virtualPos = warpedLocal;
+    }
     double nx = _virtualPos.x() + dx;
     double ny = _virtualPos.y() + dy;
     if (w->width() > 20 && w->height() > 20) {

@@ -9,6 +9,7 @@ CALayer as a CGImage instead, and the GL context (qioscontext.*) is left out.
     qt_ios_nogl.py QTBASE_SRC
 """
 import pathlib
+import re
 import sys
 
 IOS = pathlib.Path(sys.argv[1]) / "src/plugins/platforms/ios"
@@ -47,10 +48,23 @@ patch("qioswindow.mm", ('#include "qioscontext.h"\n', ""))
 # A plain CALayer, so the backing store can set its contents.
 patch("quiview.mm", ("    return [CAEAGLLayer class];\n", "    return [CALayer class];\n"))
 
+bs_h = IOS / "qiosbackingstore.h"
+bs_h_src = bs_h.read_text()
+bs_h_new, n_sub = re.subn(
+    r"(void\s+flush\s*\([^)]*\)\s*(?:override|Q_DECL_OVERRIDE)?\s*;)",
+    r"void resize(const QSize &size, const QRegion &staticContents) override;\n    \1",
+    bs_h_src,
+)
+if n_sub != 1:
+    sys.exit(f"qt_ios_nogl: qiosbackingstore.h: expected 1 flush() decl, got {n_sub}")
+bs_h.write_text(bs_h_new)
+
 (IOS / "qiosbackingstore.mm").write_text(r'''// Replaced by tools/qt_ios_nogl.py: present the raster image through Core Animation, no OpenGL.
 #include "qiosbackingstore.h"
 #include "qioswindow.h"
 
+#include <QtGui/QImage>
+#include <QtGui/QPainter>
 #include <QtGui/private/qwindow_p.h>
 
 #import <UIKit/UIKit.h>
@@ -67,6 +81,36 @@ QIOSBackingStore::~QIOSBackingStore()
 {
 }
 
+void QIOSBackingStore::resize(const QSize &size, const QRegion &staticContents)
+{
+    QRasterBackingStore::resize(size, staticContents);
+
+    // QRasterBackingStore allocates its QImage via malloc() without zeroing.
+    // On iOS (especially with mimalloc reusing freed pages), any unpainted area
+    // such as gaps between tabs, margins, or newly exposed resize regions would
+    // otherwise display random heap colors / static noise.
+    QImage *img = static_cast<QImage *>(paintDevice());
+    if (!img || img->isNull())
+        return;
+
+    const QColor clearColor = img->hasAlphaChannel()
+        ? QColor(0, 0, 0, 0)
+        : QColor(255, 255, 255, 255);
+
+    if (staticContents.isEmpty()) {
+        img->fill(clearColor);
+    } else {
+        const QRegion full(QRect(QPoint(0, 0), size));
+        const QRegion dirty = full.subtracted(staticContents);
+        if (!dirty.isEmpty()) {
+            QPainter p(img);
+            p.setCompositionMode(QPainter::CompositionMode_Source);
+            for (const QRect &r : dirty)
+                p.fillRect(r, clearColor);
+        }
+    }
+}
+
 void QIOSBackingStore::flush(QWindow *window, const QRegion &region, const QPoint &offset)
 {
     Q_UNUSED(region);
@@ -77,12 +121,16 @@ void QIOSBackingStore::flush(QWindow *window, const QRegion &region, const QPoin
         return;
 
     UIView *view = reinterpret_cast<UIView *>(window->handle()->winId());
-    CGImageRef image = toImage().toCGImage();
+    QImage img = toImage();
+    CGImageRef image = img.toCGImage();
     if (!image)
         return;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    view.layer.opaque = !img.hasAlphaChannel();
+    if (!img.hasAlphaChannel())
+        view.layer.backgroundColor = [UIColor whiteColor].CGColor;
     view.layer.contents = (id)image;
     view.layer.contentsScale = window->devicePixelRatio();
     [CATransaction commit];

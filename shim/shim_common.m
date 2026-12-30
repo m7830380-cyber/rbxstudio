@@ -658,6 +658,8 @@ static void hook_nscolor(void) {
 // Virtual cursor / mouse / modifier state shared between mobile controls and Quartz/NSEvent shims.
 static os_unfair_lock g_cursor_lock = OS_UNFAIR_LOCK_INIT;
 static CGPoint g_rbx_virtual_cursor = { 0.0, 0.0 };
+static bool g_rbx_cursor_warped = false;
+static CGPoint g_rbx_warp_target = { 0.0, 0.0 };
 static uint32_t g_rbx_pressed_mouse_buttons = 0;
 static uint64_t g_rbx_modifier_flags = 0;
 static double g_rbx_mouse_delta_x = 0.0;
@@ -673,6 +675,17 @@ void rbxport_set_virtual_cursor(double x, double y) {
     os_unfair_lock_lock(&g_cursor_lock);
     g_rbx_virtual_cursor = CGPointMake(x, y);
     os_unfair_lock_unlock(&g_cursor_lock);
+}
+bool rbxport_consume_cursor_warp(double *gx, double *gy) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    bool w = g_rbx_cursor_warped;
+    if (w) {
+        g_rbx_cursor_warped = false;
+        if (gx) *gx = g_rbx_warp_target.x;
+        if (gy) *gy = g_rbx_warp_target.y;
+    }
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return w;
 }
 void rbxport_set_mouse_delta(double dx, double dy) {
     os_unfair_lock_lock(&g_cursor_lock);
@@ -1616,6 +1629,11 @@ static id shim_cb_render_encoder(id self, SEL _cmd, id desc) {
                     SHIM_ONCE(la == 0 ? "metal: converted MTLLoadActionDontCare -> MTLLoadActionClear"
                                       : "metal: converted unseen MTLLoadActionLoad -> MTLLoadActionClear");
                     ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ca, setLaSel, 2);
+                    if (la == 0) {
+                        typedef struct { double red, green, blue, alpha; } RbxMTLClearColor;
+                        RbxMTLClearColor cc = { 0.12, 0.12, 0.14, 1.0 };
+                        ((void (*)(id, SEL, RbxMTLClearColor))objc_msgSend)(ca, sel_registerName("setClearColor:"), cc);
+                    }
                 }
             }
         }
@@ -2071,7 +2089,11 @@ int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) __asm__("_CGWa
 int32_t shim_CGWarpMouseCursorPosition(CGPoint newCursorPosition) {
     static int logged = 0;
     if (logged++ < 6) shim_log("CGWarpMouseCursorPosition(%.1f, %.1f)", newCursorPosition.x, newCursorPosition.y);
-    rbxport_set_virtual_cursor(newCursorPosition.x, newCursorPosition.y);
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_virtual_cursor = newCursorPosition;
+    g_rbx_cursor_warped = true;
+    g_rbx_warp_target = newCursorPosition;
+    os_unfair_lock_unlock(&g_cursor_lock);
     return 0;
 }
 
@@ -2079,7 +2101,11 @@ int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) __asm__
 int32_t shim_CGDisplayMoveCursorToPoint(uint32_t display, CGPoint point) {
     (void)display;
     SHIM_ONCE("CGDisplayMoveCursorToPoint");
-    rbxport_set_virtual_cursor(point.x, point.y);
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_virtual_cursor = point;
+    g_rbx_cursor_warped = true;
+    g_rbx_warp_target = point;
+    os_unfair_lock_unlock(&g_cursor_lock);
     return 0;
 }
 
