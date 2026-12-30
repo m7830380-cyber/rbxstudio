@@ -10,11 +10,13 @@
 #include <QtCore/QPointF>
 #include <QtCore/QPointer>
 #include <QtCore/QString>
+#include <QtGui/QCursor>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QWheelEvent>
 #include <QtGui/QWindow>
+#include <QtGui/qpa/qwindowsysteminterface.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -73,19 +75,29 @@ static bool rbx_is_named_render(const QString &name) {
            name.contains(QStringLiteral("Game"), Qt::CaseInsensitive);
 }
 
+static bool rbx_qwindow_is_hosting_metal(QWindow *w) {
+    if (!w) return false;
+    WId wid = w->winId();
+    if (!wid) return false;
+    UIView *v = (__bridge UIView *)(void *)wid;
+    if (![v isKindOfClass:[UIView class]]) return false;
+    const char *cname = class_getName(object_getClass(v));
+    return cname && strncmp(cname, "RbxHosting_", 11) == 0;
+}
+
 static QWindow *rbx_find_viewport_window(void) {
-    // 1. Prefer focused QEngineWidgetWindow if it is visible and exposed.
+    // 1. Prefer focused QEngineWidgetWindow / RbxHosting_ view if visible.
     if (QWindow *fw = QGuiApplication::focusWindow()) {
-        if (fw->isVisible() && fw->isExposed() && rbx_is_viewport_name(fw->objectName()) &&
-            fw->width() >= 32 && fw->height() >= 32 && rbx_qwindow_view_visible(fw)) {
+        if (fw->isVisible() && fw->width() >= 32 && fw->height() >= 32 &&
+            rbx_qwindow_view_visible(fw) &&
+            (rbx_qwindow_is_hosting_metal(fw) || (fw->isExposed() && rbx_is_viewport_name(fw->objectName())))) {
             return fw;
         }
     }
-    // 2. Prefer QEngineWidgetWindow (Studio's actual 3D viewport QWindow).
-    //    During Play Solo multiple QEngineWidgetWindows may exist (Edit + PlayClient);
-    //    prefer actually visible UIViews and the most recently created exposed one.
-    // 3. Fall back to other explicitly named viewport/render child QWindows.
-    // 4. Otherwise fall back to the top-level focus window.
+    // 2. Prefer any visible QWindow backed by RbxHosting_QUIView (the actual CAMetalLayer viewport).
+    QWindow *bestHosting = nullptr;
+    qint64 bestHostingArea = 0;
+    // 3. Otherwise prefer QEngineWidgetWindow / OGRE / Viewport / Render child QWindows.
     QWindow *bestEngine = nullptr;
     qint64 bestEngineArea = 0;
     QWindow *bestEngineFallback = nullptr;
@@ -94,10 +106,17 @@ static QWindow *rbx_find_viewport_window(void) {
     qint64 bestNamedArea = 0;
     const auto wins = QGuiApplication::allWindows();
     for (QWindow *w : wins) {
-        if (!w || !w->isVisible() || !w->isExposed() || w->parent() == nullptr) continue;
+        if (!w || !w->isVisible()) continue;
         QSize sz = w->size();
         if (sz.width() < 32 || sz.height() < 32) continue;
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
+        if (rbx_qwindow_is_hosting_metal(w) && rbx_qwindow_view_visible(w)) {
+            if (area >= bestHostingArea) {
+                bestHostingArea = area;
+                bestHosting = w;
+            }
+        }
+        if (!w->isExposed() || w->parent() == nullptr) continue;
         QString name = w->objectName();
         if (rbx_is_viewport_name(name)) {
             if (rbx_qwindow_view_visible(w)) {
@@ -116,6 +135,7 @@ static QWindow *rbx_find_viewport_window(void) {
             }
         }
     }
+    if (bestHosting) return bestHosting;
     if (bestEngine) return bestEngine;
     if (bestEngineFallback) return bestEngineFallback;
     if (bestNamed) return bestNamed;
@@ -269,6 +289,16 @@ static void rbx_update_virtual_cursor(double gx, double gy) {
     if (fn) fn(gx, gy);
 }
 
+static void rbx_update_mouse_delta(double dx, double dy) {
+    static void (*fn)(double, double) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (void (*)(double, double))dlsym(RTLD_DEFAULT, "rbxport_set_mouse_delta");
+    }
+    if (fn) fn(dx, dy);
+}
+
 static void rbx_update_pressed_buttons(Qt::MouseButtons buttons) {
     static void (*fn)(uint32_t) = nullptr;
     static bool lookedUp = false;
@@ -290,6 +320,7 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
     if (!w || !w->isVisible()) return;
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
     rbx_update_virtual_cursor(global.x(), global.y());
+    QCursor::setPos(global.toPoint());
     if (g_mouse_log_count < 16) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
@@ -299,7 +330,8 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                 (void *)w, wName.constData());
         fflush(stderr);
     }
-    QCoreApplication::postEvent(w, new QMouseEvent(type, local, global, btn, buttons, Qt::NoModifier));
+    QWindowSystemInterface::handleMouseEvent(w, local, global, buttons, btn, type,
+                                             Qt::NoModifier, Qt::MouseEventNotSynthesized);
 }
 
 static void rbx_send_wheel(int deltaY) {
@@ -481,10 +513,15 @@ static void rbx_send_wheel(int deltaY) {
         return;
     }
     CGPoint pt = [touch locationInView:self];
-    CGFloat dx = (pt.x - self.lastTouch.x) * 1.6;
-    CGFloat dy = (pt.y - self.lastTouch.y) * 1.6;
+    double sens = [[NSUserDefaults standardUserDefaults] objectForKey:@"RbxPortLookSensitivity"]
+        ? [[NSUserDefaults standardUserDefaults] doubleForKey:@"RbxPortLookSensitivity"] : 1.8;
+    if (sens < 0.5) sens = 0.5;
+    if (sens > 4.0) sens = 4.0;
+    CGFloat dx = (pt.x - self.lastTouch.x) * sens;
+    CGFloat dy = (pt.y - self.lastTouch.y) * sens;
     self.lastTouch = pt;
     _virtualPos = QPointF(_virtualPos.x() + dx, _virtualPos.y() + dy);
+    rbx_update_mouse_delta(dx, dy);
     rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, self.activeBtn);
 }
 
@@ -595,20 +632,22 @@ static void rbx_send_wheel(int deltaY) {
 
 static NSString *const kPrefControlsLayout = @"RbxPortControlsLayoutV1";
 static NSString *const kPrefControlsOpacity = @"RbxPortControlsOpacity";
+static NSString *const kPrefLookSensitivity = @"RbxPortLookSensitivity";
 
 typedef struct {
     const char *key;
+    const char *label;
     CGFloat w, h;
     CGFloat defX, defY; // normalized [0..1] center within safe area
 } RbxCtrlDef;
 
 static const RbxCtrlDef kRbxCtrlDefs[] = {
-    { "joystick",   108.0, 108.0, 0.09, 0.80 },
-    { "leftCol",     42.0, 104.0, 0.21, 0.80 },
-    { "lookPad",    112.0, 108.0, 0.91, 0.80 },
-    { "rightCol",    44.0, 106.0, 0.79, 0.80 },
-    { "actionBar",  356.0,  32.0, 0.50, 0.93 },
-    { "togglePill",  74.0,  28.0, 0.93, 0.06 },
+    { "joystick",   "Joystick",   108.0, 108.0, 0.09, 0.80 },
+    { "leftCol",    "E / Q / Slow", 42.0, 104.0, 0.21, 0.80 },
+    { "lookPad",    "Look Pad",   112.0, 108.0, 0.91, 0.80 },
+    { "rightCol",   "Pan / Zoom",  44.0, 106.0, 0.79, 0.80 },
+    { "actionBar",  "Action Bar", 356.0,  32.0, 0.50, 0.93 },
+    { "togglePill", "Pill",        74.0,  28.0, 0.93, 0.06 },
 };
 
 static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
@@ -623,6 +662,7 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 @interface RbxMobileControlsVC : UIViewController
 @property (nonatomic, strong) UIView *controlsContainer;
 @property (nonatomic, strong) UIButton *togglePill;
+@property (nonatomic, strong) UIButton *editBtn;
 @property (nonatomic, strong) RbxJoystickView *joystick;
 @property (nonatomic, strong) UIStackView *leftCol;
 @property (nonatomic, strong) RbxLookPadView *lookPad;
@@ -633,6 +673,18 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 @property (nonatomic, strong) RbxKeyboardBridge *kbBridge;
 @property (nonatomic, assign) BOOL shiftHeld;
 @property (nonatomic, assign) BOOL expanded;
+@property (nonatomic, assign) BOOL editMode;
+@property (nonatomic, copy) NSString *selectedKey;
+@property (nonatomic, strong) UIView *editHud;
+@property (nonatomic, strong) UILabel *editTitleLbl;
+@property (nonatomic, strong) UIButton *editHideBtn;
+@property (nonatomic, strong) UISlider *scaleSlider;
+@property (nonatomic, strong) UISlider *opacitySlider;
+@property (nonatomic, strong) UISlider *sensSlider;
+@property (nonatomic, strong) UILabel *scaleValLbl;
+@property (nonatomic, strong) UILabel *opacityValLbl;
+@property (nonatomic, strong) UILabel *sensValLbl;
+@property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *editGestures;
 @property (nonatomic, strong) NSTimer *zoomTimer;
 @property (nonatomic, assign) int zoomDir;
 @end
@@ -698,6 +750,18 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     UIPanGestureRecognizer *panPill = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPill:)];
     [self.togglePill addGestureRecognizer:panPill];
     [self.view addSubview:self.togglePill];
+
+    self.editBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.editBtn.frame = CGRectMake(0, 0, 46, 28);
+    [self.editBtn setTitle:@"Edit" forState:UIControlStateNormal];
+    [self.editBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.editBtn.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    self.editBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.14 blue:0.19 alpha:0.82];
+    self.editBtn.layer.cornerRadius = 14.0;
+    self.editBtn.layer.borderWidth = 1.0;
+    self.editBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
+    [self.editBtn addTarget:self action:@selector(toggleEditMode) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.editBtn];
 
     // Left: WASD Joystick + E/Q/Shift column
     self.joystick = [[RbxJoystickView alloc] initWithFrame:CGRectMake(0, 0, 108, 108)];
@@ -773,6 +837,266 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     if (alpha < 0.25) alpha = 0.25;
     if (alpha > 1.0) alpha = 1.0;
     self.controlsContainer.alpha = alpha;
+
+    self.editGestures = [NSMutableArray array];
+    NSArray<UIView *> *editableViews = @[self.joystick, self.leftCol, self.lookPad, self.rightCol, self.actionBar];
+    NSArray<NSString *> *editableKeys = @[@"joystick", @"leftCol", @"lookPad", @"rightCol", @"actionBar"];
+    for (NSUInteger i = 0; i < editableViews.count; i++) {
+        UIView *v = editableViews[i];
+        v.accessibilityIdentifier = editableKeys[i];
+        UIPanGestureRecognizer *pg = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditPan:)];
+        pg.enabled = NO;
+        pg.cancelsTouchesInView = YES;
+        [v addGestureRecognizer:pg];
+        [self.editGestures addObject:pg];
+        UITapGestureRecognizer *tg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditTap:)];
+        tg.enabled = NO;
+        tg.cancelsTouchesInView = YES;
+        [v addGestureRecognizer:tg];
+        [self.editGestures addObject:tg];
+    }
+    self.selectedKey = @"lookPad";
+    [self buildEditHud];
+}
+
+- (UIView *)controlViewForKey:(NSString *)key {
+    if ([key isEqualToString:@"joystick"]) return self.joystick;
+    if ([key isEqualToString:@"leftCol"]) return self.leftCol;
+    if ([key isEqualToString:@"lookPad"]) return self.lookPad;
+    if ([key isEqualToString:@"rightCol"]) return self.rightCol;
+    if ([key isEqualToString:@"actionBar"]) return self.actionBar;
+    return nil;
+}
+
+- (UISlider *)makeHudRow:(UIStackView *)stack title:(NSString *)title min:(float)min max:(float)max val:(float)val valueLabel:(UILabel *__strong *)outLbl sel:(SEL)sel {
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 6.0;
+    row.alignment = UIStackViewAlignmentCenter;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = title;
+    lbl.textColor = [UIColor colorWithWhite:0.9 alpha:1.0];
+    lbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    [lbl.widthAnchor constraintEqualToConstant:66.0].active = YES;
+
+    UISlider *sl = [[UISlider alloc] init];
+    sl.minimumValue = min;
+    sl.maximumValue = max;
+    sl.value = val;
+    [sl addTarget:self action:sel forControlEvents:UIControlEventValueChanged];
+
+    UILabel *vl = [[UILabel alloc] init];
+    vl.textColor = [UIColor whiteColor];
+    vl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    vl.textAlignment = NSTextAlignmentRight;
+    [vl.widthAnchor constraintEqualToConstant:38.0].active = YES;
+    *outLbl = vl;
+
+    [row addArrangedSubview:lbl];
+    [row addArrangedSubview:sl];
+    [row addArrangedSubview:vl];
+    [stack addArrangedSubview:row];
+    return sl;
+}
+
+- (void)buildEditHud {
+    UIView *hud = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 340, 142)];
+    hud.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.92];
+    hud.layer.cornerRadius = 14.0;
+    hud.layer.borderWidth = 1.0;
+    hud.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    hud.hidden = YES;
+    [self.view addSubview:hud];
+    self.editHud = hud;
+
+    UIStackView *root = [[UIStackView alloc] initWithFrame:CGRectInset(hud.bounds, 10, 8)];
+    root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    root.axis = UILayoutConstraintAxisVertical;
+    root.spacing = 6.0;
+    [hud addSubview:root];
+
+    UIStackView *top = [[UIStackView alloc] init];
+    top.axis = UILayoutConstraintAxisHorizontal;
+    top.spacing = 6.0;
+    top.alignment = UIStackViewAlignmentCenter;
+
+    self.editTitleLbl = [[UILabel alloc] init];
+    self.editTitleLbl.text = @"Look Pad";
+    self.editTitleLbl.textColor = [UIColor whiteColor];
+    self.editTitleLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+
+    self.editHideBtn = [self makeBtn:@"Hide" size:CGSizeMake(48, 24)];
+    [self.editHideBtn addTarget:self action:@selector(toggleSelectedHidden) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *rst = [self makeBtn:@"Reset" size:CGSizeMake(48, 24)];
+    [rst addTarget:self action:@selector(resetControlsLayout) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *done = [self makeBtn:@"Done" size:CGSizeMake(48, 24)];
+    done.backgroundColor = [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:0.95];
+    [done addTarget:self action:@selector(toggleEditMode) forControlEvents:UIControlEventTouchUpInside];
+
+    [top addArrangedSubview:self.editTitleLbl];
+    [top addArrangedSubview:self.editHideBtn];
+    [top addArrangedSubview:rst];
+    [top addArrangedSubview:done];
+    [root addArrangedSubview:top];
+
+    UILabel *slbl = nil, *olbl = nil, *nlbl = nil;
+    self.scaleSlider = [self makeHudRow:root title:@"Scale" min:0.55f max:1.65f val:1.0f valueLabel:&slbl sel:@selector(onScaleChanged:)];
+    self.scaleValLbl = slbl;
+    self.opacitySlider = [self makeHudRow:root title:@"Opacity" min:0.25f max:1.0f val:1.0f valueLabel:&olbl sel:@selector(onOpacityChanged:)];
+    self.opacityValLbl = olbl;
+    self.sensSlider = [self makeHudRow:root title:@"Look Sens" min:0.5f max:4.0f val:1.8f valueLabel:&nlbl sel:@selector(onSensChanged:)];
+    self.sensValLbl = nlbl;
+}
+
+- (void)refreshEditVisuals {
+    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefControlsLayout];
+    NSArray<NSString *> *keys = @[@"joystick", @"leftCol", @"lookPad", @"rightCol", @"actionBar"];
+    for (NSString *k in keys) {
+        UIView *v = [self controlViewForKey:k];
+        if (!v) continue;
+        if (self.editMode) {
+            NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[k] : nil;
+            BOOL isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+            v.hidden = NO;
+            v.alpha = isHid ? 0.35 : 1.0;
+            BOOL sel = [k isEqualToString:self.selectedKey];
+            v.layer.borderWidth = sel ? 2.0 : 1.0;
+            v.layer.borderColor = sel
+                ? [UIColor colorWithRed:0.25 green:0.65 blue:1.0 alpha:0.95].CGColor
+                : [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+        } else {
+            v.alpha = 1.0;
+            if (v == self.joystick || v == self.lookPad) {
+                v.layer.borderWidth = 1.5;
+                if (v == self.lookPad) ((RbxLookPadView *)v).panMode = ((RbxLookPadView *)v).panMode;
+                else v.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+            } else {
+                v.layer.borderWidth = 0.0;
+            }
+        }
+    }
+    if (self.editMode) {
+        const RbxCtrlDef *def = rbx_ctrl_def(self.selectedKey);
+        self.editTitleLbl.text = def ? [NSString stringWithUTF8String:def->label] : self.selectedKey;
+        NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[self.selectedKey] : nil;
+        double sc = ([entry isKindOfClass:[NSDictionary class]] && entry[@"s"]) ? [entry[@"s"] doubleValue] : 1.0;
+        BOOL isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+        [self.editHideBtn setTitle:(isHid ? @"Show" : @"Hide") forState:UIControlStateNormal];
+        self.scaleSlider.value = (float)sc;
+        self.scaleValLbl.text = [NSString stringWithFormat:@"%.2fx", sc];
+
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        double op = [ud objectForKey:kPrefControlsOpacity] ? [ud doubleForKey:kPrefControlsOpacity] : 1.0;
+        double sens = [ud objectForKey:kPrefLookSensitivity] ? [ud doubleForKey:kPrefLookSensitivity] : 1.8;
+        self.opacitySlider.value = (float)op;
+        self.opacityValLbl.text = [NSString stringWithFormat:@"%d%%", (int)llround(op * 100.0)];
+        self.sensSlider.value = (float)sens;
+        self.sensValLbl.text = [NSString stringWithFormat:@"%.1fx", sens];
+    }
+}
+
+- (void)toggleEditMode {
+    self.editMode = !self.editMode;
+    if (self.editMode) {
+        [self releaseActiveInputs];
+        if (!self.expanded) [self toggleControls];
+    }
+    for (UIGestureRecognizer *gr in self.editGestures) gr.enabled = self.editMode;
+    for (UIView *sub in @[self.leftCol, self.rightCol, self.actionBar]) {
+        for (UIView *b in sub.subviews) b.userInteractionEnabled = !self.editMode;
+    }
+    self.editHud.hidden = !self.editMode;
+    [self.editBtn setTitle:(self.editMode ? @"Done" : @"Edit") forState:UIControlStateNormal];
+    self.editBtn.backgroundColor = self.editMode
+        ? [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:0.95]
+        : [UIColor colorWithRed:0.12 green:0.14 blue:0.19 alpha:0.82];
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [self refreshEditVisuals];
+}
+
+- (void)handleEditTap:(UITapGestureRecognizer *)g {
+    if (!self.editMode || !g.view.accessibilityIdentifier) return;
+    self.selectedKey = g.view.accessibilityIdentifier;
+    [self refreshEditVisuals];
+}
+
+- (void)handleEditPan:(UIPanGestureRecognizer *)g {
+    if (!self.editMode || !g.view.accessibilityIdentifier) return;
+    UIView *v = g.view;
+    NSString *key = v.accessibilityIdentifier;
+    self.selectedKey = key;
+    CGPoint t = [g translationInView:self.controlsContainer];
+    CGPoint c = v.center;
+    c.x += t.x; c.y += t.y;
+    v.center = c;
+    [g setTranslation:CGPointZero inView:self.controlsContainer];
+    if (g.state == UIGestureRecognizerStateBegan) [self refreshEditVisuals];
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        CGRect cb = self.controlsContainer.bounds;
+        if (cb.size.width > 10.0 && cb.size.height > 10.0) {
+            CGFloat nx = MAX(0.0, MIN(1.0, (c.x - cb.origin.x) / cb.size.width));
+            CGFloat ny = MAX(0.0, MIN(1.0, (c.y - cb.origin.y) / cb.size.height));
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+            NSMutableDictionary *entry = [layout[key] isKindOfClass:[NSDictionary class]]
+                ? [layout[key] mutableCopy] : [NSMutableDictionary dictionary];
+            entry[@"x"] = @(nx);
+            entry[@"y"] = @(ny);
+            layout[key] = entry;
+            [ud setObject:layout forKey:kPrefControlsLayout];
+            [self.view setNeedsLayout];
+        }
+    }
+}
+
+- (void)onScaleChanged:(UISlider *)sl {
+    if (!self.selectedKey) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
+        ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
+    entry[@"s"] = @(sl.value);
+    layout[self.selectedKey] = entry;
+    [ud setObject:layout forKey:kPrefControlsLayout];
+    self.scaleValLbl.text = [NSString stringWithFormat:@"%.2fx", sl.value];
+    [self.view setNeedsLayout];
+}
+
+- (void)onOpacityChanged:(UISlider *)sl {
+    [[NSUserDefaults standardUserDefaults] setDouble:sl.value forKey:kPrefControlsOpacity];
+    self.controlsContainer.alpha = sl.value;
+    self.opacityValLbl.text = [NSString stringWithFormat:@"%d%%", (int)llround(sl.value * 100.0)];
+}
+
+- (void)onSensChanged:(UISlider *)sl {
+    [[NSUserDefaults standardUserDefaults] setDouble:sl.value forKey:kPrefLookSensitivity];
+    self.sensValLbl.text = [NSString stringWithFormat:@"%.1fx", sl.value];
+}
+
+- (void)toggleSelectedHidden {
+    if (!self.selectedKey) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
+        ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
+    BOOL next = ![entry[@"h"] boolValue];
+    entry[@"h"] = @(next);
+    layout[self.selectedKey] = entry;
+    [ud setObject:layout forKey:kPrefControlsLayout];
+    [self refreshEditVisuals];
+}
+
+- (void)resetControlsLayout {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kPrefControlsLayout];
+    [ud setDouble:1.0 forKey:kPrefControlsOpacity];
+    [ud setDouble:1.8 forKey:kPrefLookSensitivity];
+    self.controlsContainer.alpha = 1.0;
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    [self refreshEditVisuals];
 }
 
 - (void)applyLayoutForView:(UIView *)v key:(NSString *)key inBounds:(CGRect)area saved:(NSDictionary *)saved allowHide:(BOOL)allowHide {
@@ -810,16 +1134,25 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     [super viewDidLayoutSubviews];
     NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefControlsLayout];
     CGRect cb = self.controlsContainer.bounds;
-    [self applyLayoutForView:self.joystick  key:@"joystick"  inBounds:cb saved:saved allowHide:YES];
-    [self applyLayoutForView:self.leftCol   key:@"leftCol"   inBounds:cb saved:saved allowHide:YES];
-    [self applyLayoutForView:self.lookPad   key:@"lookPad"   inBounds:cb saved:saved allowHide:YES];
-    [self applyLayoutForView:self.rightCol  key:@"rightCol"  inBounds:cb saved:saved allowHide:YES];
-    [self applyLayoutForView:self.actionBar key:@"actionBar" inBounds:cb saved:saved allowHide:YES];
+    BOOL allowHide = !self.editMode;
+    [self applyLayoutForView:self.joystick  key:@"joystick"  inBounds:cb saved:saved allowHide:allowHide];
+    [self applyLayoutForView:self.leftCol   key:@"leftCol"   inBounds:cb saved:saved allowHide:allowHide];
+    [self applyLayoutForView:self.lookPad   key:@"lookPad"   inBounds:cb saved:saved allowHide:allowHide];
+    [self applyLayoutForView:self.rightCol  key:@"rightCol"  inBounds:cb saved:saved allowHide:allowHide];
+    [self applyLayoutForView:self.actionBar key:@"actionBar" inBounds:cb saved:saved allowHide:allowHide];
 
     if (!_draggingPill) {
         CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
         if (safeRect.size.width < 10.0) safeRect = self.view.bounds;
         [self applyLayoutForView:self.togglePill key:@"togglePill" inBounds:safeRect saved:saved allowHide:NO];
+    }
+    self.editBtn.center = CGPointMake(self.togglePill.frame.origin.x - 28.0, self.togglePill.center.y);
+    if (self.editHud) {
+        CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
+        if (safeRect.size.width < 10.0) safeRect = self.view.bounds;
+        CGFloat hw = MIN(340.0, safeRect.size.width - 24.0);
+        self.editHud.bounds = CGRectMake(0, 0, hw, 142.0);
+        self.editHud.center = CGPointMake(CGRectGetMidX(safeRect), safeRect.origin.y + 82.0);
     }
 }
 

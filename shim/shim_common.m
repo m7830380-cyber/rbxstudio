@@ -660,6 +660,8 @@ static os_unfair_lock g_cursor_lock = OS_UNFAIR_LOCK_INIT;
 static CGPoint g_rbx_virtual_cursor = { 0.0, 0.0 };
 static uint32_t g_rbx_pressed_mouse_buttons = 0;
 static uint64_t g_rbx_modifier_flags = 0;
+static double g_rbx_mouse_delta_x = 0.0;
+static double g_rbx_mouse_delta_y = 0.0;
 
 static CGPoint read_virtual_cursor(void) {
     os_unfair_lock_lock(&g_cursor_lock);
@@ -670,6 +672,12 @@ static CGPoint read_virtual_cursor(void) {
 void rbxport_set_virtual_cursor(double x, double y) {
     os_unfair_lock_lock(&g_cursor_lock);
     g_rbx_virtual_cursor = CGPointMake(x, y);
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
+void rbxport_set_mouse_delta(double dx, double dy) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_mouse_delta_x += dx;
+    g_rbx_mouse_delta_y += dy;
     os_unfair_lock_unlock(&g_cursor_lock);
 }
 void rbxport_set_pressed_mouse_buttons(uint32_t mask) {
@@ -699,6 +707,18 @@ static NSUInteger nsevent_modifier_flags(id self, SEL _cmd) {
     os_unfair_lock_unlock(&g_cursor_lock);
     return m;
 }
+static double nsevent_delta_x(id self, SEL _cmd) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    double v = g_rbx_mouse_delta_x;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return v;
+}
+static double nsevent_delta_y(id self, SEL _cmd) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    double v = g_rbx_mouse_delta_y;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return v;
+}
 static double nsevent_zero_double(id self, SEL _cmd) { return 0.0; }
 static NSInteger nsevent_zero_int(id self, SEL _cmd) { return 0; }
 static void hook_nsevent_class(Class c) {
@@ -711,8 +731,8 @@ static void hook_nsevent_class(Class c) {
     class_replaceMethod(meta, sel_registerName("mouseLocation"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
     class_replaceMethod(meta, sel_registerName("modifierFlags"), (IMP)nsevent_modifier_flags, "Q@:");
     class_replaceMethod(c, sel_registerName("locationInWindow"), (IMP)nsevent_mouse_location, "{CGPoint=dd}@:");
-    class_replaceMethod(c, sel_registerName("deltaX"), (IMP)nsevent_zero_double, "d@:");
-    class_replaceMethod(c, sel_registerName("deltaY"), (IMP)nsevent_zero_double, "d@:");
+    class_replaceMethod(c, sel_registerName("deltaX"), (IMP)nsevent_delta_x, "d@:");
+    class_replaceMethod(c, sel_registerName("deltaY"), (IMP)nsevent_delta_y, "d@:");
     class_replaceMethod(c, sel_registerName("deltaZ"), (IMP)nsevent_zero_double, "d@:");
     class_replaceMethod(c, sel_registerName("scrollingDeltaX"), (IMP)nsevent_zero_double, "d@:");
     class_replaceMethod(c, sel_registerName("scrollingDeltaY"), (IMP)nsevent_zero_double, "d@:");
@@ -1537,18 +1557,49 @@ static id shim_newlibsrc(id self, SEL _cmd, NSString *src, id opts, NSError **er
     return r;
 }
 // Diagnostics: Studio's main thread waits for GPU frame completions; log whether they happen.
-static IMP g_cb_commit, g_cb_addcompleted;
+static IMP g_cb_commit, g_cb_addcompleted, g_cb_render_encoder;
 static _Atomic long g_commits, g_completions;
+static _Atomic int g_app_in_background;
+static _Atomic int g_bg_err_logged;
 static void shim_cb_commit(id self, SEL _cmd) {
     long n = ++g_commits;
     if (n <= 5 || n % 300 == 0 || (n > 320 && n < 380)) shim_log("cb commit #%ld (completed %ld)", n, (long)g_completions);
     ((void (*)(id, SEL))g_cb_commit)(self, _cmd);
 }
+static id shim_cb_render_encoder(id self, SEL _cmd, id desc) {
+    if (desc) {
+        id cas = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("colorAttachments"));
+        if (cas) {
+            SEL idxSel = sel_registerName("objectAtIndexedSubscript:");
+            SEL texSel = sel_registerName("texture");
+            SEL laSel = sel_registerName("loadAction");
+            SEL setLaSel = sel_registerName("setLoadAction:");
+            for (NSUInteger i = 0; i < 4; i++) {
+                id ca = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(cas, idxSel, i);
+                if (!ca) continue;
+                id tex = ((id (*)(id, SEL))objc_msgSend)(ca, texSel);
+                if (!tex) continue;
+                NSUInteger la = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, laSel);
+                if (la == 0) { // MTLLoadActionDontCare -> MTLLoadActionClear to avoid uninitialized TBDR tile noise
+                    SHIM_ONCE("metal: converted MTLLoadActionDontCare -> MTLLoadActionClear");
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ca, setLaSel, 2);
+                }
+            }
+        }
+    }
+    return ((id (*)(id, SEL, id))g_cb_render_encoder)(self, _cmd, desc);
+}
 static void shim_cb_addcompleted(id self, SEL _cmd, void (^handler)(id)) {
     void (^wrapped)(id) = ^(id cb) {
         long n = ++g_completions;
         long st = ((long (*)(id, SEL))objc_msgSend)(cb, sel_registerName("status"));
-        if (n <= 5 || n % 300 == 0 || st == 5 || (n > 320 && n < 380)) {
+        if (st == 5 && atomic_load(&g_app_in_background)) {
+            if (atomic_exchange(&g_bg_err_logged, 1) == 0) {
+                id e = ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("error"));
+                shim_log("cb completed #%ld status 5 (background, further bg errors suppressed) %s",
+                         n, e ? [[e description] UTF8String] : "");
+            }
+        } else if (n <= 5 || n % 300 == 0 || st == 5 || (n > 320 && n < 380)) {
             id e = ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("error"));
             shim_log("cb completed #%ld status %ld %s", n, st, e ? [[e description] UTF8String] : "");
         }
@@ -1789,7 +1840,25 @@ static void patch_device(id dev) {
             Class cbc = object_getClass(cb);
             g_cb_commit = swizzle_dev(cbc, "commit", (IMP)shim_cb_commit);
             g_cb_addcompleted = swizzle_dev(cbc, "addCompletedHandler:", (IMP)shim_cb_addcompleted);
-            shim_log("command buffer %s: commit/completion logging on", class_getName(cbc));
+            g_cb_render_encoder = swizzle_dev(cbc, "renderCommandEncoderWithDescriptor:", (IMP)shim_cb_render_encoder);
+            shim_log("command buffer %s: commit/completion/clear-dontcare logging on", class_getName(cbc));
+            static dispatch_once_t bgOnce;
+            dispatch_once(&bgOnce, ^{
+                NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    atomic_store(&g_app_in_background, 1);
+                    atomic_store(&g_bg_err_logged, 0);
+                }];
+                [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    atomic_store(&g_app_in_background, 0);
+                }];
+                [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    atomic_store(&g_app_in_background, 0);
+                }];
+            });
         }
         id enc = cb ? ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("blitCommandEncoder")) : nil;
         if (enc) {
@@ -1986,6 +2055,18 @@ int32_t shim_CGAssociateMouseAndMouseCursorPosition(bool connected) {
     static int logged = 0;
     if (logged++ < 6) shim_log("CGAssociateMouseAndMouseCursorPosition(%d)", connected ? 1 : 0);
     return 0;
+}
+
+void shim_CGGetLastMouseDelta(int32_t *deltaX, int32_t *deltaY) __asm__("_CGGetLastMouseDelta");
+void shim_CGGetLastMouseDelta(int32_t *deltaX, int32_t *deltaY) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    int32_t dx = (int32_t)llround(g_rbx_mouse_delta_x);
+    int32_t dy = (int32_t)llround(g_rbx_mouse_delta_y);
+    g_rbx_mouse_delta_x = 0.0;
+    g_rbx_mouse_delta_y = 0.0;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    if (deltaX) *deltaX = dx;
+    if (deltaY) *deltaY = dy;
 }
 
 uint32_t shim_CGMainDisplayID(void) __asm__("_CGMainDisplayID");
