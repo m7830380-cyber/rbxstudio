@@ -897,6 +897,21 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
     }
     shim_log("setLayer: %s on %s (hosted as sublayer)", object_getClassName(layer), class_getName(cls));
     objc_setAssociatedObject(self, &kHostedLayer, layer, OBJC_ASSOCIATION_RETAIN);
+    Class mlCls = NSClassFromString(@"CAMetalLayer");
+    if (mlCls && [layer isKindOfClass:mlCls]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("setContents:"), nil);
+    CGColorSpaceRef bgCs = CGColorSpaceCreateDeviceRGB();
+    if (bgCs) {
+        CGFloat comps[4] = { 0.12, 0.12, 0.14, 1.0 };
+        CGColorRef bgCol = CGColorCreate(bgCs, comps);
+        if (bgCol) {
+            ((void (*)(id, SEL, CGColorRef))objc_msgSend)(real, sel_registerName("setBackgroundColor:"), bgCol);
+            CGColorRelease(bgCol);
+        }
+        CGColorSpaceRelease(bgCs);
+    }
     ((void (*)(id, SEL, id, unsigned))objc_msgSend)(real, sel_registerName("insertSublayer:atIndex:"), layer, 0u);
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
     ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), b);
@@ -1566,6 +1581,22 @@ static void shim_cb_commit(id self, SEL _cmd) {
     if (n <= 5 || n % 300 == 0 || (n > 320 && n < 380)) shim_log("cb commit #%ld (completed %ld)", n, (long)g_completions);
     ((void (*)(id, SEL))g_cb_commit)(self, _cmd);
 }
+static os_unfair_lock g_seen_tex_lock = OS_UNFAIR_LOCK_INIT;
+static uintptr_t g_seen_tex[512];
+static size_t g_seen_tex_idx;
+static bool tex_mark_seen(id tex) {
+    uintptr_t p = (uintptr_t)tex;
+    bool found = false;
+    os_unfair_lock_lock(&g_seen_tex_lock);
+    for (size_t i = 0; i < 512; i++) {
+        if (g_seen_tex[i] == p) { found = true; break; }
+    }
+    if (!found) {
+        g_seen_tex[g_seen_tex_idx++ & 511] = p;
+    }
+    os_unfair_lock_unlock(&g_seen_tex_lock);
+    return found;
+}
 static id shim_cb_render_encoder(id self, SEL _cmd, id desc) {
     if (desc) {
         id cas = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("colorAttachments"));
@@ -1579,9 +1610,11 @@ static id shim_cb_render_encoder(id self, SEL _cmd, id desc) {
                 if (!ca) continue;
                 id tex = ((id (*)(id, SEL))objc_msgSend)(ca, texSel);
                 if (!tex) continue;
+                bool wasSeen = tex_mark_seen(tex);
                 NSUInteger la = ((NSUInteger (*)(id, SEL))objc_msgSend)(ca, laSel);
-                if (la == 0) { // MTLLoadActionDontCare -> MTLLoadActionClear to avoid uninitialized TBDR tile noise
-                    SHIM_ONCE("metal: converted MTLLoadActionDontCare -> MTLLoadActionClear");
+                if (la == 0 || (la == 1 && !wasSeen)) { // Avoid uninitialized TBDR tile / VRAM noise
+                    SHIM_ONCE(la == 0 ? "metal: converted MTLLoadActionDontCare -> MTLLoadActionClear"
+                                      : "metal: converted unseen MTLLoadActionLoad -> MTLLoadActionClear");
                     ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ca, setLaSel, 2);
                 }
             }

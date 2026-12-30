@@ -318,19 +318,24 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                            Qt::MouseButton btn, Qt::MouseButtons buttons) {
     rbx_update_pressed_buttons(buttons);
     if (!w || !w->isVisible()) return;
+    qreal dpr = w->devicePixelRatio();
+    if (dpr <= 0.0) dpr = 1.0;
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
     rbx_update_virtual_cursor(global.x(), global.y());
     QCursor::setPos(global.toPoint());
+    QPointF localPx(local.x() * dpr, local.y() * dpr);
+    QPointF globalPx(global.x() * dpr, global.y() * dpr);
     if (g_mouse_log_count < 16) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
-        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) win=%p(%s)\n",
+        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) dpr=%.2f exp=%d win=%p(%s:%s)\n",
                 (int)type, (unsigned)btn, (unsigned)buttons,
                 local.x(), local.y(), global.x(), global.y(),
-                (void *)w, wName.constData());
+                (double)dpr, w->isExposed() ? 1 : 0,
+                (void *)w, w->metaObject()->className(), wName.constData());
         fflush(stderr);
     }
-    QWindowSystemInterface::handleMouseEvent(w, local, global, buttons, btn, type,
+    QWindowSystemInterface::handleMouseEvent(w, localPx, globalPx, buttons, btn, type,
                                              Qt::NoModifier, Qt::MouseEventNotSynthesized);
 }
 
@@ -499,6 +504,8 @@ static void rbx_send_wheel(int deltaY) {
     self.activeBtn = self.panMode ? Qt::MiddleButton : Qt::RightButton;
     self.lastTouch = [touch locationInView:self];
     _virtualPos = QPointF(w->width() * 0.5, w->height() * 0.5);
+    w->requestActivate();
+    rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, Qt::NoButton);
     rbx_send_mouse(w, QEvent::MouseButtonPress, _virtualPos, self.activeBtn, self.activeBtn);
     self.backgroundColor = [UIColor colorWithRed:0.15 green:0.32 blue:0.60 alpha:0.65];
 }
@@ -520,7 +527,15 @@ static void rbx_send_wheel(int deltaY) {
     CGFloat dx = (pt.x - self.lastTouch.x) * sens;
     CGFloat dy = (pt.y - self.lastTouch.y) * sens;
     self.lastTouch = pt;
-    _virtualPos = QPointF(_virtualPos.x() + dx, _virtualPos.y() + dy);
+    double nx = _virtualPos.x() + dx;
+    double ny = _virtualPos.y() + dy;
+    if (w->width() > 20 && w->height() > 20) {
+        if (nx < 8.0) nx = 8.0;
+        if (nx > w->width() - 8.0) nx = w->width() - 8.0;
+        if (ny < 8.0) ny = 8.0;
+        if (ny > w->height() - 8.0) ny = w->height() - 8.0;
+    }
+    _virtualPos = QPointF(nx, ny);
     rbx_update_mouse_delta(dx, dy);
     rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, self.activeBtn);
 }
@@ -633,6 +648,97 @@ static void rbx_send_wheel(int deltaY) {
 static NSString *const kPrefControlsLayout = @"RbxPortControlsLayoutV1";
 static NSString *const kPrefControlsOpacity = @"RbxPortControlsOpacity";
 static NSString *const kPrefLookSensitivity = @"RbxPortLookSensitivity";
+static NSString *const kPrefCustomButtons = @"RbxPortCustomButtonsV1";
+
+typedef struct {
+    const char *id;
+    const char *name;
+    int qtKey;
+    Qt::KeyboardModifiers mods;
+    int special; // 0=key, 1=LClick, 2=RClick, 3=MClick, 4=ZoomIn, 5=ZoomOut
+} RbxCustomActionDef;
+
+static const RbxCustomActionDef kRbxCustomActions[] = {
+    { "Space",     "Space (Jump)",     Qt::Key_Space,     Qt::NoModifier,      0 },
+    { "Shift",     "Shift (Slow)",     Qt::Key_Shift,     Qt::NoModifier,      0 },
+    { "Ctrl",      "Cmd / Ctrl",       Qt::Key_Control,   Qt::NoModifier,      0 },
+    { "Alt",       "Alt / Option",     Qt::Key_Alt,       Qt::NoModifier,      0 },
+    { "E",         "E (Up)",           Qt::Key_E,         Qt::NoModifier,      0 },
+    { "Q",         "Q (Down)",         Qt::Key_Q,         Qt::NoModifier,      0 },
+    { "R",         "R (Rotate)",       Qt::Key_R,         Qt::NoModifier,      0 },
+    { "T",         "T (Tilt)",         Qt::Key_T,         Qt::NoModifier,      0 },
+    { "F",         "F (Focus)",        Qt::Key_F,         Qt::NoModifier,      0 },
+    { "C",         "C",                Qt::Key_C,         Qt::NoModifier,      0 },
+    { "X",         "X",                Qt::Key_X,         Qt::NoModifier,      0 },
+    { "Z",         "Z",                Qt::Key_Z,         Qt::NoModifier,      0 },
+    { "W",         "W",                Qt::Key_W,         Qt::NoModifier,      0 },
+    { "A",         "A",                Qt::Key_A,         Qt::NoModifier,      0 },
+    { "S",         "S",                Qt::Key_S,         Qt::NoModifier,      0 },
+    { "D",         "D",                Qt::Key_D,         Qt::NoModifier,      0 },
+    { "Tab",       "Tab",              Qt::Key_Tab,       Qt::NoModifier,      0 },
+    { "Esc",       "Esc",              Qt::Key_Escape,    Qt::NoModifier,      0 },
+    { "Backspace", "Backspace",        Qt::Key_Backspace, Qt::NoModifier,      0 },
+    { "Delete",    "Delete",           Qt::Key_Delete,    Qt::NoModifier,      0 },
+    { "Enter",     "Enter / Return",   Qt::Key_Return,    Qt::NoModifier,      0 },
+    { "F5",        "F5 (Play)",        Qt::Key_F5,        Qt::NoModifier,      0 },
+    { "Cmd+Z",     "Cmd+Z (Undo)",     Qt::Key_Z,         Qt::ControlModifier, 0 },
+    { "Cmd+Y",     "Cmd+Y (Redo)",     Qt::Key_Y,         Qt::ControlModifier, 0 },
+    { "Cmd+D",     "Cmd+D (Duplicate)",Qt::Key_D,         Qt::ControlModifier, 0 },
+    { "Cmd+C",     "Cmd+C (Copy)",     Qt::Key_C,         Qt::ControlModifier, 0 },
+    { "Cmd+V",     "Cmd+V (Paste)",    Qt::Key_V,         Qt::ControlModifier, 0 },
+    { "Cmd+X",     "Cmd+X (Cut)",      Qt::Key_X,         Qt::ControlModifier, 0 },
+    { "Cmd+G",     "Cmd+G (Group)",    Qt::Key_G,         Qt::ControlModifier, 0 },
+    { "Cmd+S",     "Cmd+S (Save)",     Qt::Key_S,         Qt::ControlModifier, 0 },
+    { "Cmd+1",     "Cmd+1 (Select)",   Qt::Key_1,         Qt::ControlModifier, 0 },
+    { "Cmd+2",     "Cmd+2 (Move)",     Qt::Key_2,         Qt::ControlModifier, 0 },
+    { "Cmd+3",     "Cmd+3 (Scale)",    Qt::Key_3,         Qt::ControlModifier, 0 },
+    { "Cmd+4",     "Cmd+4 (Rotate)",   Qt::Key_4,         Qt::ControlModifier, 0 },
+    { "1",         "Key 1",            Qt::Key_1,         Qt::NoModifier,      0 },
+    { "2",         "Key 2",            Qt::Key_2,         Qt::NoModifier,      0 },
+    { "3",         "Key 3",            Qt::Key_3,         Qt::NoModifier,      0 },
+    { "4",         "Key 4",            Qt::Key_4,         Qt::NoModifier,      0 },
+    { "5",         "Key 5",            Qt::Key_5,         Qt::NoModifier,      0 },
+    { "LClick",    "Left Click",       0,                 Qt::NoModifier,      1 },
+    { "RClick",    "Right Click",      0,                 Qt::NoModifier,      2 },
+    { "MClick",    "Middle Click",     0,                 Qt::NoModifier,      3 },
+    { "ZoomIn",    "Zoom In",          0,                 Qt::NoModifier,      4 },
+    { "ZoomOut",   "Zoom Out",         0,                 Qt::NoModifier,      5 },
+};
+
+static const RbxCustomActionDef *rbx_find_custom_action(NSString *actId) {
+    const char *cid = actId.UTF8String;
+    if (cid) {
+        for (size_t i = 0; i < sizeof(kRbxCustomActions) / sizeof(kRbxCustomActions[0]); i++) {
+            if (strcmp(kRbxCustomActions[i].id, cid) == 0) return &kRbxCustomActions[i];
+        }
+    }
+    return &kRbxCustomActions[0];
+}
+
+static UIColor *rbx_custom_color(NSInteger idx, BOOL active) {
+    CGFloat a = active ? 0.90 : 0.72;
+    switch (idx) {
+        case 1:  return [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:a]; // Blue
+        case 2:  return [UIColor colorWithRed:0.14 green:0.62 blue:0.38 alpha:a]; // Green
+        case 3:  return [UIColor colorWithRed:0.85 green:0.55 blue:0.12 alpha:a]; // Amber
+        case 4:  return [UIColor colorWithRed:0.80 green:0.22 blue:0.24 alpha:a]; // Red
+        case 5:  return [UIColor colorWithRed:0.54 green:0.30 blue:0.82 alpha:a]; // Purple
+        default: return active
+            ? [UIColor colorWithRed:0.17 green:0.50 blue:1.0 alpha:a]
+            : [UIColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.68];      // Dark
+    }
+}
+
+static NSString *rbx_color_name(NSInteger idx) {
+    switch (idx) {
+        case 1: return @"Blue";
+        case 2: return @"Green";
+        case 3: return @"Amber";
+        case 4: return @"Red";
+        case 5: return @"Purple";
+        default: return @"Dark";
+    }
+}
 
 typedef struct {
     const char *key;
@@ -678,6 +784,7 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 @property (nonatomic, strong) UIView *editHud;
 @property (nonatomic, strong) UILabel *editTitleLbl;
 @property (nonatomic, strong) UIButton *editHideBtn;
+@property (nonatomic, strong) UIButton *editBtnProps;
 @property (nonatomic, strong) UISlider *scaleSlider;
 @property (nonatomic, strong) UISlider *opacitySlider;
 @property (nonatomic, strong) UISlider *sensSlider;
@@ -685,6 +792,10 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 @property (nonatomic, strong) UILabel *opacityValLbl;
 @property (nonatomic, strong) UILabel *sensValLbl;
 @property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *editGestures;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *customButtons;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIButton *> *customBtnViews;
+@property (nonatomic, strong) NSMutableSet<NSString *> *heldCustomIds;
+@property (nonatomic, strong) NSMutableSet<NSString *> *toggledCustomIds;
 @property (nonatomic, strong) NSTimer *zoomTimer;
 @property (nonatomic, assign) int zoomDir;
 @end
@@ -856,7 +967,148 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
         [self.editGestures addObject:tg];
     }
     self.selectedKey = @"lookPad";
+    self.customBtnViews = [NSMutableDictionary dictionary];
+    self.heldCustomIds = [NSMutableSet set];
+    self.toggledCustomIds = [NSMutableSet set];
+    [self loadAndRebuildCustomButtons];
     [self buildEditHud];
+}
+
+- (NSMutableDictionary *)customDefForId:(NSString *)cid {
+    if (!cid) return nil;
+    for (NSMutableDictionary *d in self.customButtons) {
+        if ([d[@"id"] isEqualToString:cid]) return d;
+    }
+    return nil;
+}
+
+- (void)saveCustomButtons {
+    [[NSUserDefaults standardUserDefaults] setObject:self.customButtons forKey:kPrefCustomButtons];
+}
+
+- (void)loadAndRebuildCustomButtons {
+    for (UIButton *b in self.customBtnViews.allValues) [b removeFromSuperview];
+    [self.customBtnViews removeAllObjects];
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kPrefCustomButtons];
+    self.customButtons = [NSMutableArray array];
+    if ([saved isKindOfClass:[NSArray class]]) {
+        for (id item in saved) {
+            if ([item isKindOfClass:[NSDictionary class]] && item[@"id"]) {
+                [self.customButtons addObject:[item mutableCopy]];
+            }
+        }
+    }
+    for (NSMutableDictionary *def in self.customButtons) {
+        [self createViewForCustomDef:def];
+    }
+}
+
+- (UIButton *)createViewForCustomDef:(NSMutableDictionary *)def {
+    NSString *cid = def[@"id"];
+    NSString *lbl = [def[@"label"] isKindOfClass:[NSString class]] ? def[@"label"] : @"Btn";
+    NSInteger colIdx = [def[@"color"] integerValue];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.bounds = CGRectMake(0, 0, 56, 36);
+    [b setTitle:lbl forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.65;
+    b.backgroundColor = rbx_custom_color(colIdx, NO);
+    b.layer.cornerRadius = 10.0;
+    b.layer.borderWidth = 1.0;
+    b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    b.accessibilityIdentifier = cid;
+    b.userInteractionEnabled = YES;
+
+    [b addTarget:self action:@selector(customBtnDown:) forControlEvents:UIControlEventTouchDown];
+    [b addTarget:self action:@selector(customBtnUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+
+    UIPanGestureRecognizer *pg = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditPan:)];
+    pg.enabled = self.editMode;
+    pg.cancelsTouchesInView = YES;
+    [b addGestureRecognizer:pg];
+    [self.editGestures addObject:pg];
+
+    UITapGestureRecognizer *tg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditTap:)];
+    tg.enabled = self.editMode;
+    tg.cancelsTouchesInView = YES;
+    [b addGestureRecognizer:tg];
+    [self.editGestures addObject:tg];
+
+    [self.controlsContainer addSubview:b];
+    self.customBtnViews[cid] = b;
+    return b;
+}
+
+- (void)fireCustomAction:(NSString *)actId press:(BOOL)press {
+    const RbxCustomActionDef *ad = rbx_find_custom_action(actId);
+    if (!ad) return;
+    if (ad->special == 0) {
+        rbx_send_key(ad->qtKey, press, ad->mods);
+    } else if (ad->special >= 1 && ad->special <= 3) {
+        QWindow *w = rbx_find_viewport_window();
+        if (!w) return;
+        Qt::MouseButton mb = (ad->special == 1) ? Qt::LeftButton : (ad->special == 2 ? Qt::RightButton : Qt::MiddleButton);
+        QPointF pt(w->width() * 0.5, w->height() * 0.5);
+        rbx_send_mouse(w, press ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
+                       pt, mb, press ? mb : Qt::NoButton);
+    } else if (ad->special == 4 && press) {
+        rbx_send_wheel(120);
+    } else if (ad->special == 5 && press) {
+        rbx_send_wheel(-120);
+    }
+}
+
+- (void)customBtnDown:(UIButton *)sender {
+    if (self.editMode) return;
+    NSString *cid = sender.accessibilityIdentifier;
+    NSMutableDictionary *def = [self customDefForId:cid];
+    if (!def) return;
+    NSString *mode = def[@"mode"] ?: @"hold";
+    NSString *act = def[@"action"] ?: @"Space";
+    NSInteger colIdx = [def[@"color"] integerValue];
+    if ([mode isEqualToString:@"toggle"]) {
+        BOOL wasOn = [self.toggledCustomIds containsObject:cid];
+        if (wasOn) {
+            [self.toggledCustomIds removeObject:cid];
+            [self fireCustomAction:act press:NO];
+            sender.backgroundColor = rbx_custom_color(colIdx, NO);
+        } else {
+            [self.toggledCustomIds addObject:cid];
+            [self fireCustomAction:act press:YES];
+            sender.backgroundColor = rbx_custom_color(colIdx, YES);
+        }
+    } else if ([mode isEqualToString:@"tap"]) {
+        sender.backgroundColor = rbx_custom_color(colIdx, YES);
+        [self fireCustomAction:act press:YES];
+        [self fireCustomAction:act press:NO];
+    } else {
+        if (![self.heldCustomIds containsObject:cid]) {
+            [self.heldCustomIds addObject:cid];
+            sender.backgroundColor = rbx_custom_color(colIdx, YES);
+            [self fireCustomAction:act press:YES];
+        }
+    }
+}
+
+- (void)customBtnUp:(UIButton *)sender {
+    if (self.editMode) return;
+    NSString *cid = sender.accessibilityIdentifier;
+    NSMutableDictionary *def = [self customDefForId:cid];
+    if (!def) return;
+    NSString *mode = def[@"mode"] ?: @"hold";
+    NSString *act = def[@"action"] ?: @"Space";
+    NSInteger colIdx = [def[@"color"] integerValue];
+    if ([mode isEqualToString:@"tap"]) {
+        sender.backgroundColor = rbx_custom_color(colIdx, NO);
+    } else if ([mode isEqualToString:@"hold"]) {
+        if ([self.heldCustomIds containsObject:cid]) {
+            [self.heldCustomIds removeObject:cid];
+            sender.backgroundColor = rbx_custom_color(colIdx, NO);
+            [self fireCustomAction:act press:NO];
+        }
+    }
 }
 
 - (UIView *)controlViewForKey:(NSString *)key {
@@ -865,7 +1117,7 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     if ([key isEqualToString:@"lookPad"]) return self.lookPad;
     if ([key isEqualToString:@"rightCol"]) return self.rightCol;
     if ([key isEqualToString:@"actionBar"]) return self.actionBar;
-    return nil;
+    return self.customBtnViews[key];
 }
 
 - (UISlider *)makeHudRow:(UIStackView *)stack title:(NSString *)title min:(float)min max:(float)max val:(float)val valueLabel:(UILabel *__strong *)outLbl sel:(SEL)sel {
@@ -925,16 +1177,28 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     self.editTitleLbl.text = @"Look Pad";
     self.editTitleLbl.textColor = [UIColor whiteColor];
     self.editTitleLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    self.editTitleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
 
-    self.editHideBtn = [self makeBtn:@"Hide" size:CGSizeMake(48, 24)];
+    UIButton *addBtn = [self makeBtn:@"+ Add" size:CGSizeMake(50, 24)];
+    addBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.58 blue:0.35 alpha:0.95];
+    [addBtn addTarget:self action:@selector(onAddCustomButton) forControlEvents:UIControlEventTouchUpInside];
+
+    self.editBtnProps = [self makeBtn:@"Edit" size:CGSizeMake(40, 24)];
+    self.editBtnProps.backgroundColor = [UIColor colorWithRed:0.42 green:0.32 blue:0.78 alpha:0.95];
+    [self.editBtnProps addTarget:self action:@selector(onEditSelectedCustomButton) forControlEvents:UIControlEventTouchUpInside];
+    self.editBtnProps.hidden = YES;
+
+    self.editHideBtn = [self makeBtn:@"Hide" size:CGSizeMake(44, 24)];
     [self.editHideBtn addTarget:self action:@selector(toggleSelectedHidden) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *rst = [self makeBtn:@"Reset" size:CGSizeMake(48, 24)];
+    UIButton *rst = [self makeBtn:@"Reset" size:CGSizeMake(44, 24)];
     [rst addTarget:self action:@selector(resetControlsLayout) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *done = [self makeBtn:@"Done" size:CGSizeMake(48, 24)];
+    UIButton *done = [self makeBtn:@"Done" size:CGSizeMake(44, 24)];
     done.backgroundColor = [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:0.95];
     [done addTarget:self action:@selector(toggleEditMode) forControlEvents:UIControlEventTouchUpInside];
 
     [top addArrangedSubview:self.editTitleLbl];
+    [top addArrangedSubview:addBtn];
+    [top addArrangedSubview:self.editBtnProps];
     [top addArrangedSubview:self.editHideBtn];
     [top addArrangedSubview:rst];
     [top addArrangedSubview:done];
@@ -949,15 +1213,224 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     self.sensValLbl = nlbl;
 }
 
+- (void)restoreStudioKeyWindow {
+    QWindow *top = rbx_find_top_window();
+    if (top && top->winId()) {
+        UIView *v = (__bridge UIView *)(void *)top->winId();
+        if ([v isKindOfClass:[UIView class]] && v.window) {
+            [v.window makeKeyWindow];
+        }
+    }
+}
+
+- (void)presentCustomButtonEditorForId:(NSString *)editId {
+    NSMutableDictionary *existing = [self customDefForId:editId];
+    BOOL isNew = (existing == nil);
+    NSString *initLabel = existing[@"label"] ?: @"Btn";
+    __block NSString *chosenAction = existing[@"action"] ?: @"Space";
+    __block NSString *chosenMode = existing[@"mode"] ?: @"hold";
+    __block NSInteger chosenColor = existing ? [existing[@"color"] integerValue] : 1;
+
+    [self.view.window makeKeyWindow];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:(isNew ? @"Add Custom Button" : @"Edit Custom Button")
+                                                                message:@"Set label, action, mode and color"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Button Label (e.g. Jump, Undo)";
+        tf.text = initLabel;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Action: %s", rbx_find_custom_action(chosenAction)->name]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *typed = ac.textFields.firstObject.text;
+        UIAlertController *pick = [UIAlertController alertControllerWithTitle:@"Choose Action"
+                                                                      message:nil
+                                                               preferredStyle:UIAlertControllerStyleActionSheet];
+        size_t n = sizeof(kRbxCustomActions) / sizeof(kRbxCustomActions[0]);
+        for (size_t i = 0; i < n; i++) {
+            NSString *aid = [NSString stringWithUTF8String:kRbxCustomActions[i].id];
+            NSString *aname = [NSString stringWithUTF8String:kRbxCustomActions[i].name];
+            [pick addAction:[UIAlertAction actionWithTitle:aname style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                (void)act;
+                NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
+                if (typed.length > 0) tmp[@"label"] = typed;
+                else if (isNew) tmp[@"label"] = aid;
+                tmp[@"action"] = aid;
+                tmp[@"mode"] = chosenMode;
+                tmp[@"color"] = @(chosenColor);
+                if (isNew) {
+                    NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
+                                     (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
+                    tmp[@"id"] = nid;
+                    tmp[@"x"] = @(0.50);
+                    tmp[@"y"] = @(0.55);
+                    tmp[@"s"] = @(1.0);
+                    tmp[@"h"] = @(NO);
+                    [weakSelf.customButtons addObject:tmp];
+                    [weakSelf createViewForCustomDef:tmp];
+                    [weakSelf saveCustomButtons];
+                    weakSelf.selectedKey = nid;
+                    [weakSelf.view setNeedsLayout];
+                    [weakSelf.view layoutIfNeeded];
+                    [weakSelf refreshEditVisuals];
+                    [weakSelf presentCustomButtonEditorForId:nid];
+                } else {
+                    UIButton *bv = weakSelf.customBtnViews[editId];
+                    if (bv) [bv setTitle:tmp[@"label"] forState:UIControlStateNormal];
+                    [weakSelf saveCustomButtons];
+                    [weakSelf refreshEditVisuals];
+                    [weakSelf presentCustomButtonEditorForId:editId];
+                }
+            }]];
+        }
+        [pick addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
+            (void)act;
+            [weakSelf restoreStudioKeyWindow];
+        }]];
+        if (pick.popoverPresentationController) {
+            pick.popoverPresentationController.sourceView = weakSelf.editHud;
+            pick.popoverPresentationController.sourceRect = weakSelf.editHud.bounds;
+        }
+        [weakSelf presentViewController:pick animated:YES completion:nil];
+    }]];
+
+    [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Mode: %@", [chosenMode capitalizedString]]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *nextMode = [chosenMode isEqualToString:@"hold"] ? @"tap"
+                           : ([chosenMode isEqualToString:@"tap"] ? @"toggle" : @"hold");
+        NSString *typed = ac.textFields.firstObject.text;
+        NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
+        tmp[@"label"] = (typed.length > 0) ? typed : initLabel;
+        tmp[@"action"] = chosenAction;
+        tmp[@"mode"] = nextMode;
+        tmp[@"color"] = @(chosenColor);
+        if (isNew) {
+            NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
+                             (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
+            tmp[@"id"] = nid; tmp[@"x"] = @(0.50); tmp[@"y"] = @(0.55); tmp[@"s"] = @(1.0); tmp[@"h"] = @(NO);
+            [weakSelf.customButtons addObject:tmp];
+            [weakSelf createViewForCustomDef:tmp];
+            weakSelf.selectedKey = nid;
+        }
+        [weakSelf saveCustomButtons];
+        [weakSelf.view setNeedsLayout];
+        [weakSelf refreshEditVisuals];
+        [weakSelf presentCustomButtonEditorForId:tmp[@"id"]];
+    }]];
+
+    [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Color: %@", rbx_color_name(chosenColor)]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        (void)a;
+        NSInteger nextColor = (chosenColor + 1) % 6;
+        NSString *typed = ac.textFields.firstObject.text;
+        NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
+        tmp[@"label"] = (typed.length > 0) ? typed : initLabel;
+        tmp[@"action"] = chosenAction;
+        tmp[@"mode"] = chosenMode;
+        tmp[@"color"] = @(nextColor);
+        if (isNew) {
+            NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
+                             (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
+            tmp[@"id"] = nid; tmp[@"x"] = @(0.50); tmp[@"y"] = @(0.55); tmp[@"s"] = @(1.0); tmp[@"h"] = @(NO);
+            [weakSelf.customButtons addObject:tmp];
+            [weakSelf createViewForCustomDef:tmp];
+            weakSelf.selectedKey = nid;
+        } else {
+            UIButton *bv = weakSelf.customBtnViews[editId];
+            if (bv) bv.backgroundColor = rbx_custom_color(nextColor, NO);
+        }
+        [weakSelf saveCustomButtons];
+        [weakSelf.view setNeedsLayout];
+        [weakSelf refreshEditVisuals];
+        [weakSelf presentCustomButtonEditorForId:tmp[@"id"]];
+    }]];
+
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *typed = ac.textFields.firstObject.text;
+        NSString *finalLbl = (typed.length > 0) ? typed : chosenAction;
+        if (isNew) {
+            NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
+                             (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
+            NSMutableDictionary *nd = [@{
+                @"id": nid, @"label": finalLbl, @"action": chosenAction, @"mode": chosenMode,
+                @"color": @(chosenColor), @"x": @(0.50), @"y": @(0.55), @"s": @(1.0), @"h": @(NO)
+            } mutableCopy];
+            [weakSelf.customButtons addObject:nd];
+            [weakSelf createViewForCustomDef:nd];
+            weakSelf.selectedKey = nid;
+        } else {
+            existing[@"label"] = finalLbl;
+            UIButton *bv = weakSelf.customBtnViews[editId];
+            if (bv) {
+                [bv setTitle:finalLbl forState:UIControlStateNormal];
+                bv.backgroundColor = rbx_custom_color(chosenColor, NO);
+            }
+        }
+        [weakSelf saveCustomButtons];
+        [weakSelf.view setNeedsLayout];
+        [weakSelf.view layoutIfNeeded];
+        [weakSelf refreshEditVisuals];
+        [weakSelf restoreStudioKeyWindow];
+    }]];
+
+    if (!isNew) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Delete Button" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            (void)a;
+            UIButton *bv = weakSelf.customBtnViews[editId];
+            [bv removeFromSuperview];
+            [weakSelf.customBtnViews removeObjectForKey:editId];
+            [weakSelf.customButtons removeObject:existing];
+            [weakSelf saveCustomButtons];
+            weakSelf.selectedKey = @"lookPad";
+            [weakSelf.view setNeedsLayout];
+            [weakSelf refreshEditVisuals];
+            [weakSelf restoreStudioKeyWindow];
+        }]];
+    }
+
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf restoreStudioKeyWindow];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onAddCustomButton {
+    [self presentCustomButtonEditorForId:nil];
+}
+
+- (void)onEditSelectedCustomButton {
+    if ([self customDefForId:self.selectedKey]) {
+        [self presentCustomButtonEditorForId:self.selectedKey];
+    }
+}
+
 - (void)refreshEditVisuals {
     NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefControlsLayout];
-    NSArray<NSString *> *keys = @[@"joystick", @"leftCol", @"lookPad", @"rightCol", @"actionBar"];
+    NSMutableArray<NSString *> *keys = [@[@"joystick", @"leftCol", @"lookPad", @"rightCol", @"actionBar"] mutableCopy];
+    for (NSMutableDictionary *cd in self.customButtons) {
+        if (cd[@"id"]) [keys addObject:cd[@"id"]];
+    }
     for (NSString *k in keys) {
         UIView *v = [self controlViewForKey:k];
         if (!v) continue;
+        NSMutableDictionary *cdef = [self customDefForId:k];
         if (self.editMode) {
-            NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[k] : nil;
-            BOOL isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+            BOOL isHid = NO;
+            if (cdef) {
+                isHid = [cdef[@"h"] boolValue];
+            } else {
+                NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[k] : nil;
+                isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+            }
             v.hidden = NO;
             v.alpha = isHid ? 0.35 : 1.0;
             BOOL sel = [k isEqualToString:self.selectedKey];
@@ -971,17 +1444,33 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
                 v.layer.borderWidth = 1.5;
                 if (v == self.lookPad) ((RbxLookPadView *)v).panMode = ((RbxLookPadView *)v).panMode;
                 else v.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+            } else if (cdef) {
+                v.layer.borderWidth = 1.0;
+                v.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
             } else {
                 v.layer.borderWidth = 0.0;
             }
         }
     }
     if (self.editMode) {
-        const RbxCtrlDef *def = rbx_ctrl_def(self.selectedKey);
-        self.editTitleLbl.text = def ? [NSString stringWithUTF8String:def->label] : self.selectedKey;
-        NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[self.selectedKey] : nil;
-        double sc = ([entry isKindOfClass:[NSDictionary class]] && entry[@"s"]) ? [entry[@"s"] doubleValue] : 1.0;
-        BOOL isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+        NSMutableDictionary *cdef = [self customDefForId:self.selectedKey];
+        const RbxCtrlDef *def = cdef ? NULL : rbx_ctrl_def(self.selectedKey);
+        self.editBtnProps.hidden = (cdef == nil);
+        if (cdef) {
+            self.editTitleLbl.text = [NSString stringWithFormat:@"%@ (%@)", cdef[@"label"] ?: @"Btn", cdef[@"action"] ?: @""];
+        } else {
+            self.editTitleLbl.text = def ? [NSString stringWithUTF8String:def->label] : self.selectedKey;
+        }
+        double sc = 1.0;
+        BOOL isHid = NO;
+        if (cdef) {
+            sc = cdef[@"s"] ? [cdef[@"s"] doubleValue] : 1.0;
+            isHid = [cdef[@"h"] boolValue];
+        } else {
+            NSDictionary *entry = [saved isKindOfClass:[NSDictionary class]] ? saved[self.selectedKey] : nil;
+            sc = ([entry isKindOfClass:[NSDictionary class]] && entry[@"s"]) ? [entry[@"s"] doubleValue] : 1.0;
+            isHid = [entry isKindOfClass:[NSDictionary class]] && [entry[@"h"] boolValue];
+        }
         [self.editHideBtn setTitle:(isHid ? @"Show" : @"Hide") forState:UIControlStateNormal];
         self.scaleSlider.value = (float)sc;
         self.scaleValLbl.text = [NSString stringWithFormat:@"%.2fx", sc];
@@ -1038,14 +1527,21 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
         if (cb.size.width > 10.0 && cb.size.height > 10.0) {
             CGFloat nx = MAX(0.0, MIN(1.0, (c.x - cb.origin.x) / cb.size.width));
             CGFloat ny = MAX(0.0, MIN(1.0, (c.y - cb.origin.y) / cb.size.height));
-            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-            NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
-            NSMutableDictionary *entry = [layout[key] isKindOfClass:[NSDictionary class]]
-                ? [layout[key] mutableCopy] : [NSMutableDictionary dictionary];
-            entry[@"x"] = @(nx);
-            entry[@"y"] = @(ny);
-            layout[key] = entry;
-            [ud setObject:layout forKey:kPrefControlsLayout];
+            NSMutableDictionary *cdef = [self customDefForId:key];
+            if (cdef) {
+                cdef[@"x"] = @(nx);
+                cdef[@"y"] = @(ny);
+                [self saveCustomButtons];
+            } else {
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+                NSMutableDictionary *entry = [layout[key] isKindOfClass:[NSDictionary class]]
+                    ? [layout[key] mutableCopy] : [NSMutableDictionary dictionary];
+                entry[@"x"] = @(nx);
+                entry[@"y"] = @(ny);
+                layout[key] = entry;
+                [ud setObject:layout forKey:kPrefControlsLayout];
+            }
             [self.view setNeedsLayout];
         }
     }
@@ -1053,13 +1549,19 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 
 - (void)onScaleChanged:(UISlider *)sl {
     if (!self.selectedKey) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
-        ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
-    entry[@"s"] = @(sl.value);
-    layout[self.selectedKey] = entry;
-    [ud setObject:layout forKey:kPrefControlsLayout];
+    NSMutableDictionary *cdef = [self customDefForId:self.selectedKey];
+    if (cdef) {
+        cdef[@"s"] = @(sl.value);
+        [self saveCustomButtons];
+    } else {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
+            ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
+        entry[@"s"] = @(sl.value);
+        layout[self.selectedKey] = entry;
+        [ud setObject:layout forKey:kPrefControlsLayout];
+    }
     self.scaleValLbl.text = [NSString stringWithFormat:@"%.2fx", sl.value];
     [self.view setNeedsLayout];
 }
@@ -1077,23 +1579,32 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 
 - (void)toggleSelectedHidden {
     if (!self.selectedKey) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
-        ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
-    BOOL next = ![entry[@"h"] boolValue];
-    entry[@"h"] = @(next);
-    layout[self.selectedKey] = entry;
-    [ud setObject:layout forKey:kPrefControlsLayout];
+    NSMutableDictionary *cdef = [self customDefForId:self.selectedKey];
+    if (cdef) {
+        cdef[@"h"] = @(![cdef[@"h"] boolValue]);
+        [self saveCustomButtons];
+    } else {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSMutableDictionary *layout = [[ud dictionaryForKey:kPrefControlsLayout] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSMutableDictionary *entry = [layout[self.selectedKey] isKindOfClass:[NSDictionary class]]
+            ? [layout[self.selectedKey] mutableCopy] : [NSMutableDictionary dictionary];
+        BOOL next = ![entry[@"h"] boolValue];
+        entry[@"h"] = @(next);
+        layout[self.selectedKey] = entry;
+        [ud setObject:layout forKey:kPrefControlsLayout];
+    }
     [self refreshEditVisuals];
 }
 
 - (void)resetControlsLayout {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud removeObjectForKey:kPrefControlsLayout];
+    [ud removeObjectForKey:kPrefCustomButtons];
     [ud setDouble:1.0 forKey:kPrefControlsOpacity];
     [ud setDouble:1.8 forKey:kPrefLookSensitivity];
     self.controlsContainer.alpha = 1.0;
+    self.selectedKey = @"lookPad";
+    [self loadAndRebuildCustomButtons];
     [self.view setNeedsLayout];
     [self.view layoutIfNeeded];
     [self refreshEditVisuals];
@@ -1140,6 +1651,23 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     [self applyLayoutForView:self.lookPad   key:@"lookPad"   inBounds:cb saved:saved allowHide:allowHide];
     [self applyLayoutForView:self.rightCol  key:@"rightCol"  inBounds:cb saved:saved allowHide:allowHide];
     [self applyLayoutForView:self.actionBar key:@"actionBar" inBounds:cb saved:saved allowHide:allowHide];
+    for (NSMutableDictionary *cd in self.customButtons) {
+        NSString *cid = cd[@"id"];
+        UIButton *bv = self.customBtnViews[cid];
+        if (!bv || cb.size.width < 10.0 || cb.size.height < 10.0) continue;
+        CGFloat nx = cd[@"x"] ? [cd[@"x"] doubleValue] : 0.50;
+        CGFloat ny = cd[@"y"] ? [cd[@"y"] doubleValue] : 0.55;
+        CGFloat sc = cd[@"s"] ? [cd[@"s"] doubleValue] : 1.0;
+        if (sc < 0.55) sc = 0.55;
+        if (sc > 1.65) sc = 1.65;
+        bv.hidden = (allowHide && [cd[@"h"] boolValue]);
+        bv.transform = CGAffineTransformIdentity;
+        bv.bounds = CGRectMake(0, 0, 56.0, 36.0);
+        bv.transform = CGAffineTransformMakeScale(sc, sc);
+        CGFloat cx = MAX(cb.origin.x + 28.0 * sc + 4.0, MIN(cb.origin.x + cb.size.width - 28.0 * sc - 4.0, cb.origin.x + nx * cb.size.width));
+        CGFloat cy = MAX(cb.origin.y + 18.0 * sc + 4.0, MIN(cb.origin.y + cb.size.height - 18.0 * sc - 4.0, cb.origin.y + ny * cb.size.height));
+        bv.center = CGPointMake(cx, cy);
+    }
 
     if (!_draggingPill) {
         CGRect safeRect = self.view.safeAreaLayoutGuide.layoutFrame;
@@ -1188,6 +1716,11 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     if (_eHeld) { _eHeld = NO; rbx_send_key(Qt::Key_E, false); }
     if (_qHeld) { _qHeld = NO; rbx_send_key(Qt::Key_Q, false); }
     if (_spaceHeld) { _spaceHeld = NO; rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); }
+    for (NSString *cid in [self.heldCustomIds copy]) {
+        NSMutableDictionary *cd = [self customDefForId:cid];
+        if (cd) [self fireCustomAction:cd[@"action"] press:NO];
+    }
+    [self.heldCustomIds removeAllObjects];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1366,6 +1899,7 @@ static void rbx_install_ime_crash_guard(void) {
 }
 
 extern "C" __attribute__((visibility("default"))) void rbx_install_mobile_controls_delayed(void) {
+    QGuiApplication::setQuitOnLastWindowClosed(false);
     rbx_install_ime_crash_guard();
 
     // CI-only Play Solo autotest hook (strictly env-gated, never active on real devices).
