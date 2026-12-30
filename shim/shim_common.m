@@ -664,6 +664,8 @@ static uint32_t g_rbx_pressed_mouse_buttons = 0;
 static uint64_t g_rbx_modifier_flags = 0;
 static double g_rbx_mouse_delta_x = 0.0;
 static double g_rbx_mouse_delta_y = 0.0;
+static double g_rbx_last_step_dx = 0.0;
+static double g_rbx_last_step_dy = 0.0;
 
 static CGPoint read_virtual_cursor(void) {
     os_unfair_lock_lock(&g_cursor_lock);
@@ -691,11 +693,17 @@ void rbxport_set_mouse_delta(double dx, double dy) {
     os_unfair_lock_lock(&g_cursor_lock);
     g_rbx_mouse_delta_x += dx;
     g_rbx_mouse_delta_y += dy;
+    g_rbx_last_step_dx = dx;
+    g_rbx_last_step_dy = dy;
     os_unfair_lock_unlock(&g_cursor_lock);
 }
 void rbxport_set_pressed_mouse_buttons(uint32_t mask) {
     os_unfair_lock_lock(&g_cursor_lock);
     g_rbx_pressed_mouse_buttons = mask;
+    if (mask == 0) {
+        g_rbx_last_step_dx = 0.0;
+        g_rbx_last_step_dy = 0.0;
+    }
     os_unfair_lock_unlock(&g_cursor_lock);
 }
 void rbxport_set_modifier_flags(uint64_t mask) {
@@ -722,13 +730,13 @@ static NSUInteger nsevent_modifier_flags(id self, SEL _cmd) {
 }
 static double nsevent_delta_x(id self, SEL _cmd) {
     os_unfair_lock_lock(&g_cursor_lock);
-    double v = g_rbx_mouse_delta_x;
+    double v = g_rbx_last_step_dx;
     os_unfair_lock_unlock(&g_cursor_lock);
     return v;
 }
 static double nsevent_delta_y(id self, SEL _cmd) {
     os_unfair_lock_lock(&g_cursor_lock);
-    double v = g_rbx_mouse_delta_y;
+    double v = g_rbx_last_step_dy;
     os_unfair_lock_unlock(&g_cursor_lock);
     return v;
 }
@@ -1483,6 +1491,7 @@ static id try_newlib_mode(id self, SEL _cmd, const void *p, size_t n, dispatch_d
         return ((id (*)(id, SEL, dispatch_data_t, NSError **))g_newlib_orig)(self, _cmd, orig_data, err);
     }
     void *copy = malloc(n);
+    if (!copy) return nil;
     memcpy(copy, p, n);
     uint8_t *b = (uint8_t *)copy;
     b[5] &= 0x7f;
@@ -1629,11 +1638,9 @@ static id shim_cb_render_encoder(id self, SEL _cmd, id desc) {
                     SHIM_ONCE(la == 0 ? "metal: converted MTLLoadActionDontCare -> MTLLoadActionClear"
                                       : "metal: converted unseen MTLLoadActionLoad -> MTLLoadActionClear");
                     ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ca, setLaSel, 2);
-                    if (la == 0) {
-                        typedef struct { double red, green, blue, alpha; } RbxMTLClearColor;
-                        RbxMTLClearColor cc = { 0.12, 0.12, 0.14, 1.0 };
-                        ((void (*)(id, SEL, RbxMTLClearColor))objc_msgSend)(ca, sel_registerName("setClearColor:"), cc);
-                    }
+                    typedef struct { double red, green, blue, alpha; } RbxMTLClearColor;
+                    RbxMTLClearColor cc = { 0.0, 0.0, 0.0, 0.0 };
+                    ((void (*)(id, SEL, RbxMTLClearColor))objc_msgSend)(ca, sel_registerName("setClearColor:"), cc);
                 }
             }
         }
@@ -2075,7 +2082,13 @@ const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType,
 
 int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) __asm__("_CGEventGetIntegerValueField");
 int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) {
-    (void)event; (void)field;
+    (void)event;
+    if (field == 4 || field == 5) { // kCGMouseEventDeltaX / kCGMouseEventDeltaY
+        os_unfair_lock_lock(&g_cursor_lock);
+        int64_t v = (int64_t)llround(field == 4 ? g_rbx_last_step_dx : g_rbx_last_step_dy);
+        os_unfair_lock_unlock(&g_cursor_lock);
+        return v;
+    }
     return 0;
 }
 
@@ -2355,7 +2368,12 @@ __attribute__((constructor)) static void rbxport_hook_cookies(void) {
 
 // ---- Keychain fallback when kSecAttrAccessGroup / entitlements are missing (-34018) ----
 #import <Security/Security.h>
-static NSMutableDictionary<NSString *, NSData *> *g_kc_fallback;
+static NSMutableDictionary<NSString *, NSData *> *kc_fallback_store(void) {
+    static NSMutableDictionary<NSString *, NSData *> *store;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ store = [NSMutableDictionary new]; });
+    return store;
+}
 static NSString *kc_key(CFDictionaryRef q) {
     if (!q) return nil;
     NSDictionary *d = (__bridge NSDictionary *)q;
@@ -2375,9 +2393,10 @@ static OSStatus shim_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
     OSStatus st = SecItemCopyMatching(q2 ? q2 : query, result);
     if (q2) CFRelease(q2);
     if (st == errSecMissingEntitlement) {
+        NSMutableDictionary *store = kc_fallback_store();
         NSString *k = kc_key(query);
         NSData *v = nil;
-        @synchronized (g_kc_fallback) { v = k ? g_kc_fallback[k] : nil; }
+        @synchronized (store) { v = k ? store[k] : nil; }
         if (!v) return errSecItemNotFound;
         if (result) *result = CFBridgingRetain([v copy]);
         return errSecSuccess;
@@ -2389,12 +2408,11 @@ static OSStatus shim_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     OSStatus st = SecItemAdd(a2 ? a2 : attributes, result);
     if (a2) CFRelease(a2);
     if (st == errSecMissingEntitlement) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ g_kc_fallback = [NSMutableDictionary new]; });
+        NSMutableDictionary *store = kc_fallback_store();
         NSString *k = kc_key(attributes);
         NSData *v = ((__bridge NSDictionary *)attributes)[(__bridge id)kSecValueData];
         if (k && [v isKindOfClass:[NSData class]]) {
-            @synchronized (g_kc_fallback) { g_kc_fallback[k] = [v copy]; }
+            @synchronized (store) { store[k] = [v copy]; }
             return errSecSuccess;
         }
     }
@@ -2406,12 +2424,11 @@ static OSStatus shim_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsT
     if (q2) CFRelease(q2);
     if (a2) CFRelease(a2);
     if (st == errSecMissingEntitlement) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ g_kc_fallback = [NSMutableDictionary new]; });
+        NSMutableDictionary *store = kc_fallback_store();
         NSString *k = kc_key(query);
         NSData *v = ((__bridge NSDictionary *)attrsToUpdate)[(__bridge id)kSecValueData];
         if (k && [v isKindOfClass:[NSData class]]) {
-            @synchronized (g_kc_fallback) { g_kc_fallback[k] = [v copy]; }
+            @synchronized (store) { store[k] = [v copy]; }
             return errSecSuccess;
         }
     }
@@ -2422,8 +2439,9 @@ static OSStatus shim_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = SecItemDelete(q2 ? q2 : query);
     if (q2) CFRelease(q2);
     if (st == errSecMissingEntitlement) {
+        NSMutableDictionary *store = kc_fallback_store();
         NSString *k = kc_key(query);
-        if (k) @synchronized (g_kc_fallback) { [g_kc_fallback removeObjectForKey:k]; }
+        if (k) @synchronized (store) { [store removeObjectForKey:k]; }
         return errSecSuccess;
     }
     return st;
@@ -2576,16 +2594,22 @@ static id find_presenting_vc(void) {
     if (!appCls) return nil;
     id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
     NSArray *wins = app ? ((NSArray *(*)(id, SEL))objc_msgSend)(app, sel_registerName("windows")) : nil;
-    id bestWin = nil;
+    id bestWin = nil, fallbackWin = nil;
     for (id w in wins) {
         BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
         id rvc = ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("rootViewController"));
         if (!hidden && rvc) {
+            const char *cname = class_getName(object_getClass(w));
+            if (strcmp(cname, "RbxMobileControlsWindow") == 0) {
+                if (!fallbackWin) fallbackWin = w;
+                continue;
+            }
             BOOL isKey = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isKeyWindow"));
             if (isKey) { bestWin = w; break; }
             if (!bestWin) bestWin = w;
         }
     }
+    if (!bestWin) bestWin = fallbackWin;
     id vc = bestWin ? ((id (*)(id, SEL))objc_msgSend)(bestWin, sel_registerName("rootViewController")) : nil;
     while (vc) {
         id presented = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("presentedViewController"));
@@ -2632,16 +2656,23 @@ static NSInteger openpanel_run_modal(id self, SEL _cmd) {
     (void)_cmd;
     __block BOOL done = NO;
     __block NSInteger res = 0;
-    dispatch_block_t show = ^{
+    if ([NSThread isMainThread]) {
         openpanel_present(self, ^(NSInteger r) {
             res = r;
             done = YES;
         });
-    };
-    if ([NSThread isMainThread]) show();
-    else dispatch_sync(dispatch_get_main_queue(), show);
-    while (!done) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        while (!done) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+    } else {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            openpanel_present(self, ^(NSInteger r) {
+                res = r;
+                dispatch_semaphore_signal(sem);
+            });
+        });
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     }
     return res;
 }

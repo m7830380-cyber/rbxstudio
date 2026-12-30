@@ -344,9 +344,12 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                 nativeScaleY = vb.size.height / (double)w->height();
             }
         }
-    } else if (const char *sf = getenv("QT_SCALE_FACTOR")) {
-        double s = atof(sf);
-        if (s >= 0.25 && s <= 4.0) nativeScaleX = nativeScaleY = s;
+    }
+    if (!view) {
+        if (const char *sf = getenv("QT_SCALE_FACTOR")) {
+            double s = atof(sf);
+            if (s >= 0.25 && s <= 4.0) nativeScaleX = nativeScaleY = s;
+        }
     }
 
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
@@ -541,6 +544,7 @@ static void rbx_send_wheel(int deltaY) {
     self.activeBtn = self.panMode ? Qt::MiddleButton : Qt::RightButton;
     self.lastTouch = [touch locationInView:self];
     _virtualPos = QPointF(w->width() * 0.5, w->height() * 0.5);
+    rbx_consume_cursor_warp(nullptr, nullptr);
     w->requestActivate();
     rbx_send_mouse(w, QEvent::MouseMove, _virtualPos, Qt::NoButton, Qt::NoButton);
     rbx_send_mouse(w, QEvent::MouseButtonPress, _virtualPos, self.activeBtn, self.activeBtn);
@@ -1034,8 +1038,19 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     [[NSUserDefaults standardUserDefaults] setObject:self.customButtons forKey:kPrefCustomButtons];
 }
 
+- (void)removeEditGesturesForView:(UIView *)v {
+    if (!v) return;
+    for (UIGestureRecognizer *gr in [v.gestureRecognizers copy]) {
+        [self.editGestures removeObject:gr];
+        [v removeGestureRecognizer:gr];
+    }
+}
+
 - (void)loadAndRebuildCustomButtons {
-    for (UIButton *b in self.customBtnViews.allValues) [b removeFromSuperview];
+    for (UIButton *b in self.customBtnViews.allValues) {
+        [self removeEditGesturesForView:b];
+        [b removeFromSuperview];
+    }
     [self.customBtnViews removeAllObjects];
     NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kPrefCustomButtons];
     self.customButtons = [NSMutableArray array];
@@ -1271,13 +1286,21 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     }
 }
 
-- (void)presentCustomButtonEditorForId:(NSString *)editId {
+- (void)presentCustomButtonEditorForId:(NSString *)editId draft:(NSMutableDictionary *)draft {
     NSMutableDictionary *existing = [self customDefForId:editId];
     BOOL isNew = (existing == nil);
-    NSString *initLabel = existing[@"label"] ?: @"Btn";
-    __block NSString *chosenAction = existing[@"action"] ?: @"Space";
-    __block NSString *chosenMode = existing[@"mode"] ?: @"hold";
-    __block NSInteger chosenColor = existing ? [existing[@"color"] integerValue] : 1;
+    if (!draft) {
+        draft = existing ? [existing mutableCopy] : [@{
+            @"label": @"Btn",
+            @"action": @"Space",
+            @"mode": @"hold",
+            @"color": @(1),
+        } mutableCopy];
+    }
+    NSString *initLabel = draft[@"label"] ?: @"Btn";
+    NSString *chosenAction = draft[@"action"] ?: @"Space";
+    NSString *chosenMode = draft[@"mode"] ?: @"hold";
+    NSInteger chosenColor = [draft[@"color"] integerValue];
 
     [self.view.window makeKeyWindow];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:(isNew ? @"Add Custom Button" : @"Edit Custom Button")
@@ -1295,109 +1318,63 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
                                          handler:^(UIAlertAction *a) {
         (void)a;
         NSString *typed = ac.textFields.firstObject.text;
-        UIAlertController *pick = [UIAlertController alertControllerWithTitle:@"Choose Action"
-                                                                      message:nil
-                                                               preferredStyle:UIAlertControllerStyleActionSheet];
-        size_t n = sizeof(kRbxCustomActions) / sizeof(kRbxCustomActions[0]);
-        for (size_t i = 0; i < n; i++) {
-            NSString *aid = [NSString stringWithUTF8String:kRbxCustomActions[i].id];
-            NSString *aname = [NSString stringWithUTF8String:kRbxCustomActions[i].name];
-            [pick addAction:[UIAlertAction actionWithTitle:aname style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        if (typed.length > 0) draft[@"label"] = typed;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *pick = [UIAlertController alertControllerWithTitle:@"Choose Action"
+                                                                          message:nil
+                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
+            size_t n = sizeof(kRbxCustomActions) / sizeof(kRbxCustomActions[0]);
+            for (size_t i = 0; i < n; i++) {
+                NSString *aid = [NSString stringWithUTF8String:kRbxCustomActions[i].id];
+                NSString *aname = [NSString stringWithUTF8String:kRbxCustomActions[i].name];
+                [pick addAction:[UIAlertAction actionWithTitle:aname style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+                    (void)act;
+                    if ([draft[@"label"] isEqualToString:@"Btn"] || [draft[@"label"] isEqualToString:chosenAction]) {
+                        draft[@"label"] = aid;
+                    }
+                    draft[@"action"] = aid;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf presentCustomButtonEditorForId:editId draft:draft];
+                    });
+                }]];
+            }
+            [pick addAction:[UIAlertAction actionWithTitle:@"Back" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
                 (void)act;
-                NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
-                if (typed.length > 0) tmp[@"label"] = typed;
-                else if (isNew) tmp[@"label"] = aid;
-                tmp[@"action"] = aid;
-                tmp[@"mode"] = chosenMode;
-                tmp[@"color"] = @(chosenColor);
-                if (isNew) {
-                    NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
-                                     (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
-                    tmp[@"id"] = nid;
-                    tmp[@"x"] = @(0.50);
-                    tmp[@"y"] = @(0.55);
-                    tmp[@"s"] = @(1.0);
-                    tmp[@"h"] = @(NO);
-                    [weakSelf.customButtons addObject:tmp];
-                    [weakSelf createViewForCustomDef:tmp];
-                    [weakSelf saveCustomButtons];
-                    weakSelf.selectedKey = nid;
-                    [weakSelf.view setNeedsLayout];
-                    [weakSelf.view layoutIfNeeded];
-                    [weakSelf refreshEditVisuals];
-                    [weakSelf presentCustomButtonEditorForId:nid];
-                } else {
-                    UIButton *bv = weakSelf.customBtnViews[editId];
-                    if (bv) [bv setTitle:tmp[@"label"] forState:UIControlStateNormal];
-                    [weakSelf saveCustomButtons];
-                    [weakSelf refreshEditVisuals];
-                    [weakSelf presentCustomButtonEditorForId:editId];
-                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf presentCustomButtonEditorForId:editId draft:draft];
+                });
             }]];
-        }
-        [pick addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
-            (void)act;
-            [weakSelf restoreStudioKeyWindow];
-        }]];
-        if (pick.popoverPresentationController) {
-            pick.popoverPresentationController.sourceView = weakSelf.editHud;
-            pick.popoverPresentationController.sourceRect = weakSelf.editHud.bounds;
-        }
-        [weakSelf presentViewController:pick animated:YES completion:nil];
+            if (pick.popoverPresentationController) {
+                pick.popoverPresentationController.sourceView = weakSelf.editHud;
+                pick.popoverPresentationController.sourceRect = weakSelf.editHud.bounds;
+            }
+            [weakSelf presentViewController:pick animated:YES completion:nil];
+        });
     }]];
 
     [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Mode: %@", [chosenMode capitalizedString]]
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         (void)a;
-        NSString *nextMode = [chosenMode isEqualToString:@"hold"] ? @"tap"
-                           : ([chosenMode isEqualToString:@"tap"] ? @"toggle" : @"hold");
         NSString *typed = ac.textFields.firstObject.text;
-        NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
-        tmp[@"label"] = (typed.length > 0) ? typed : initLabel;
-        tmp[@"action"] = chosenAction;
-        tmp[@"mode"] = nextMode;
-        tmp[@"color"] = @(chosenColor);
-        if (isNew) {
-            NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
-                             (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
-            tmp[@"id"] = nid; tmp[@"x"] = @(0.50); tmp[@"y"] = @(0.55); tmp[@"s"] = @(1.0); tmp[@"h"] = @(NO);
-            [weakSelf.customButtons addObject:tmp];
-            [weakSelf createViewForCustomDef:tmp];
-            weakSelf.selectedKey = nid;
-        }
-        [weakSelf saveCustomButtons];
-        [weakSelf.view setNeedsLayout];
-        [weakSelf refreshEditVisuals];
-        [weakSelf presentCustomButtonEditorForId:tmp[@"id"]];
+        if (typed.length > 0) draft[@"label"] = typed;
+        draft[@"mode"] = [chosenMode isEqualToString:@"hold"] ? @"tap"
+                       : ([chosenMode isEqualToString:@"tap"] ? @"toggle" : @"hold");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentCustomButtonEditorForId:editId draft:draft];
+        });
     }]];
 
     [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Color: %@", rbx_color_name(chosenColor)]
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         (void)a;
-        NSInteger nextColor = (chosenColor + 1) % 6;
         NSString *typed = ac.textFields.firstObject.text;
-        NSMutableDictionary *tmp = existing ?: [NSMutableDictionary dictionary];
-        tmp[@"label"] = (typed.length > 0) ? typed : initLabel;
-        tmp[@"action"] = chosenAction;
-        tmp[@"mode"] = chosenMode;
-        tmp[@"color"] = @(nextColor);
-        if (isNew) {
-            NSString *nid = [NSString stringWithFormat:@"c_%lld_%u",
-                             (long long)[[NSDate date] timeIntervalSince1970], arc4random_uniform(10000)];
-            tmp[@"id"] = nid; tmp[@"x"] = @(0.50); tmp[@"y"] = @(0.55); tmp[@"s"] = @(1.0); tmp[@"h"] = @(NO);
-            [weakSelf.customButtons addObject:tmp];
-            [weakSelf createViewForCustomDef:tmp];
-            weakSelf.selectedKey = nid;
-        } else {
-            UIButton *bv = weakSelf.customBtnViews[editId];
-            if (bv) bv.backgroundColor = rbx_custom_color(nextColor, NO);
-        }
-        [weakSelf saveCustomButtons];
-        [weakSelf.view setNeedsLayout];
-        [weakSelf refreshEditVisuals];
-        [weakSelf presentCustomButtonEditorForId:tmp[@"id"]];
+        if (typed.length > 0) draft[@"label"] = typed;
+        draft[@"color"] = @((chosenColor + 1) % 6);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentCustomButtonEditorForId:editId draft:draft];
+        });
     }]];
 
     [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -1416,6 +1393,9 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
             weakSelf.selectedKey = nid;
         } else {
             existing[@"label"] = finalLbl;
+            existing[@"action"] = chosenAction;
+            existing[@"mode"] = chosenMode;
+            existing[@"color"] = @(chosenColor);
             UIButton *bv = weakSelf.customBtnViews[editId];
             if (bv) {
                 [bv setTitle:finalLbl forState:UIControlStateNormal];
@@ -1433,9 +1413,12 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
         [ac addAction:[UIAlertAction actionWithTitle:@"Delete Button" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
             (void)a;
             UIButton *bv = weakSelf.customBtnViews[editId];
+            [weakSelf removeEditGesturesForView:bv];
             [bv removeFromSuperview];
             [weakSelf.customBtnViews removeObjectForKey:editId];
             [weakSelf.customButtons removeObject:existing];
+            [weakSelf.heldCustomIds removeObject:editId];
+            [weakSelf.toggledCustomIds removeObject:editId];
             [weakSelf saveCustomButtons];
             weakSelf.selectedKey = @"lookPad";
             [weakSelf.view setNeedsLayout];
@@ -1452,12 +1435,12 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
 }
 
 - (void)onAddCustomButton {
-    [self presentCustomButtonEditorForId:nil];
+    [self presentCustomButtonEditorForId:nil draft:nil];
 }
 
 - (void)onEditSelectedCustomButton {
     if ([self customDefForId:self.selectedKey]) {
-        [self presentCustomButtonEditorForId:self.selectedKey];
+        [self presentCustomButtonEditorForId:self.selectedKey draft:nil];
     }
 }
 
@@ -1738,6 +1721,7 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     CGPoint c = self.togglePill.center;
     c.x += t.x; c.y += t.y;
     self.togglePill.center = c;
+    self.editBtn.center = CGPointMake(self.togglePill.frame.origin.x - 28.0, c.y);
     [g setTranslation:CGPointZero inView:self.view];
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
         _draggingPill = NO;
@@ -1766,7 +1750,11 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
     if (_spaceHeld) { _spaceHeld = NO; rbx_send_key(Qt::Key_Space, false, Qt::NoModifier, QStringLiteral(" ")); }
     for (NSString *cid in [self.heldCustomIds copy]) {
         NSMutableDictionary *cd = [self customDefForId:cid];
-        if (cd) [self fireCustomAction:cd[@"action"] press:NO];
+        if (cd) {
+            [self fireCustomAction:cd[@"action"] press:NO];
+            UIButton *bv = self.customBtnViews[cid];
+            if (bv) bv.backgroundColor = rbx_custom_color([cd[@"color"] integerValue], NO);
+        }
     }
     [self.heldCustomIds removeAllObjects];
 }

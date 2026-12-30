@@ -906,6 +906,8 @@ static const double kPresets[5] = { 0.50, 0.65, 0.75, 1.00, 1.25 };
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud removeObjectForKey:kPrefControlsLayout];
     [ud removeObjectForKey:kPrefControlsOpacity];
+    [ud removeObjectForKey:@"RbxPortLookSensitivity"];
+    [ud removeObjectForKey:@"RbxPortCustomButtonsV1"];
     [ud removeObjectForKey:kPrefSelectedPlace];
     [ud synchronize];
     [self updatePlaceUI];

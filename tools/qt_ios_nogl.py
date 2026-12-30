@@ -52,7 +52,7 @@ bs_h = IOS / "qiosbackingstore.h"
 bs_h_src = bs_h.read_text()
 bs_h_new, n_sub = re.subn(
     r"(void\s+flush\s*\([^)]*\)\s*(?:override|Q_DECL_OVERRIDE)?\s*;)",
-    r"void resize(const QSize &size, const QRegion &staticContents) override;\n    \1",
+    r"void beginPaint(const QRegion &region) override;\n    \1",
     bs_h_src,
 )
 if n_sub != 1:
@@ -64,7 +64,6 @@ bs_h.write_text(bs_h_new)
 #include "qioswindow.h"
 
 #include <QtGui/QImage>
-#include <QtGui/QPainter>
 #include <QtGui/private/qwindow_p.h>
 
 #import <UIKit/UIKit.h>
@@ -81,33 +80,26 @@ QIOSBackingStore::~QIOSBackingStore()
 {
 }
 
-void QIOSBackingStore::resize(const QSize &size, const QRegion &staticContents)
+void QIOSBackingStore::beginPaint(const QRegion &region)
 {
-    QRasterBackingStore::resize(size, staticContents);
+    const QImage *before = static_cast<const QImage *>(paintDevice());
+    const qint64 oldKey = (before && !before->isNull()) ? before->cacheKey() : 0;
 
-    // QRasterBackingStore allocates its QImage via malloc() without zeroing.
-    // On iOS (especially with mimalloc reusing freed pages), any unpainted area
-    // such as gaps between tabs, margins, or newly exposed resize regions would
-    // otherwise display random heap colors / static noise.
+    // QRasterBackingStore::resize() only records m_requestedSize; the actual QImage
+    // is allocated lazily here inside QRasterBackingStore::beginPaint() via malloc()
+    // without zeroing. With mimalloc reusing freed pages, any unpainted gap (tab
+    // spacings, dock margins, newly resized regions) would show random heap colors
+    // or static noise unless we clear freshly allocated backing images here.
+    QRasterBackingStore::beginPaint(region);
+
     QImage *img = static_cast<QImage *>(paintDevice());
     if (!img || img->isNull())
         return;
 
-    const QColor clearColor = img->hasAlphaChannel()
-        ? QColor(0, 0, 0, 0)
-        : QColor(255, 255, 255, 255);
-
-    if (staticContents.isEmpty()) {
-        img->fill(clearColor);
-    } else {
-        const QRegion full(QRect(QPoint(0, 0), size));
-        const QRegion dirty = full.subtracted(staticContents);
-        if (!dirty.isEmpty()) {
-            QPainter p(img);
-            p.setCompositionMode(QPainter::CompositionMode_Source);
-            for (const QRect &r : dirty)
-                p.fillRect(r, clearColor);
-        }
+    if (img->cacheKey() != oldKey) {
+        img->fill(img->hasAlphaChannel()
+            ? QColor(0, 0, 0, 0)
+            : QColor(255, 255, 255, 255));
     }
 }
 
@@ -129,7 +121,7 @@ void QIOSBackingStore::flush(QWindow *window, const QRegion &region, const QPoin
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     view.layer.opaque = !img.hasAlphaChannel();
-    if (!img.hasAlphaChannel())
+    if (!img.hasAlphaChannel() && view.layer.sublayers.count == 0)
         view.layer.backgroundColor = [UIColor whiteColor].CGColor;
     view.layer.contents = (id)image;
     view.layer.contentsScale = window->devicePixelRatio();
