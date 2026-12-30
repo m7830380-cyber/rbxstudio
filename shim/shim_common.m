@@ -2037,6 +2037,22 @@ int32_t shim_CGGetOnlineDisplayList(uint32_t maxDisplays, uint32_t *onlineDispla
     return 0;
 }
 
+int32_t shim_IORegistryEntryCreateCFProperties(uint32_t entry, CFMutableDictionaryRef *properties,
+                                             CFAllocatorRef allocator, uint32_t options)
+    __asm__("_IORegistryEntryCreateCFProperties");
+int32_t shim_IORegistryEntryCreateCFProperties(uint32_t entry, CFMutableDictionaryRef *properties,
+                                             CFAllocatorRef allocator, uint32_t options) {
+    (void)entry; (void)options;
+    SHIM_ONCE("IORegistryEntryCreateCFProperties");
+    if (properties) {
+        *properties = CFDictionaryCreateMutable(allocator ? allocator : kCFAllocatorDefault,
+                                                0, &kCFTypeDictionaryKeyCallBacks,
+                                                &kCFTypeDictionaryValueCallBacks);
+        if (!*properties) return -536870211;
+    }
+    return 0;
+}
+
 // ---- -[NSView displayLinkWithTarget:selector:] (macOS 14) -> CADisplayLink ----
 static id view_display_link(id self, SEL _cmd, id target, SEL action) {
     return ((id (*)(Class, SEL, id, SEL))objc_msgSend)(objc_getClass("CADisplayLink"),

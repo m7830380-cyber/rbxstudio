@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -468,6 +469,8 @@ static const NSUInteger kLayoutDefCount = sizeof(kLayoutDefs) / sizeof(kLayoutDe
 static UIWindow *g_launcher_win = nil;
 static BOOL g_launcher_started = NO;
 static void (*g_orig_did_finish_launching)(id, SEL, NSNotification *) = NULL;
+static void (*g_orig_will_terminate)(id, SEL) = NULL;
+static void *(*g_get_event_dispatcher)(void) = NULL;
 
 static double clamp_scale(double v) {
     if (v < 0.40) return 0.40;
@@ -1040,6 +1043,14 @@ static void rbx_hook_did_finish_launching(id self, SEL _cmd, NSNotification *not
     }
 }
 
+static void rbx_hook_will_terminate(id self, SEL _cmd) {
+    if (!g_launcher_started || (g_get_event_dispatcher && !g_get_event_dispatcher())) {
+        rbx_launcher_log("launcher_ui: skipped applicationWillTerminate (started=%d)", g_launcher_started ? 1 : 0);
+        return;
+    }
+    if (g_orig_will_terminate) g_orig_will_terminate(self, _cmd);
+}
+
 void rbx_install_launcher_hook(void) {
     Class cls = objc_getClass("QIOSApplicationStateTracker");
     if (!cls) {
@@ -1055,4 +1066,11 @@ void rbx_install_launcher_hook(void) {
     g_orig_did_finish_launching = (void (*)(id, SEL, NSNotification *))method_getImplementation(m);
     method_setImplementation(m, (IMP)rbx_hook_did_finish_launching);
     rbx_launcher_log("launcher_ui: hooked +[QIOSApplicationStateTracker applicationDidFinishLaunching:]");
+
+    g_get_event_dispatcher = (void *(*)(void))dlsym(RTLD_DEFAULT, "_ZN16QCoreApplication15eventDispatcherEv");
+    Method termM = class_getClassMethod(cls, @selector(applicationWillTerminate));
+    if (termM) {
+        g_orig_will_terminate = (void (*)(id, SEL))method_getImplementation(termM);
+        method_setImplementation(termM, (IMP)rbx_hook_will_terminate);
+    }
 }
