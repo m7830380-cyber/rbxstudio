@@ -201,7 +201,7 @@ jobs:
             --out "build/RobloxStudio-${{ steps.ver.outputs.version }}.tipa" "${flags[@]}"
 
       - name: Save iOS 16.2 symbol oracle
-        if: steps.rtcache.outputs.cache-hit != 'true'
+        if: always() && steps.rtcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/ios162-rt-cache.json

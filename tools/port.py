@@ -1162,7 +1162,8 @@ def cmd_uikit(a):
     mobctrl = qd / "mobile_controls.o"
     qinc = qt / "include"
     vdir = next(d for d in sorted((qinc / "QtCore").iterdir()) if d.is_dir() and re.match(r"\d+\.\d+\.\d+$", d.name))
-    incs = [y for d in (qinc, qinc / "QtCore", qinc / "QtGui", vdir, vdir / "QtCore", qt / "mkspecs" / "macx-ios-clang") for y in ("-I", d)]
+    incs = [y for d in (qinc, qinc / "QtCore", qinc / "QtGui", vdir, vdir / "QtCore",
+                        qinc / "QtGui" / vdir.name, qt / "mkspecs" / "macx-ios-clang") for y in ("-I", d)]
     run(cxx + ["-c", "-O1", "-std=c++17", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "qios_glue.cpp", "-o", glue])
     run(cxx + ["-c", "-O1", "-std=c++17", "-fobjc-arc", "-DQT_NO_DEBUG", *incs, REPO / "shim" / "mobile_controls.mm", "-o", mobctrl])
 
