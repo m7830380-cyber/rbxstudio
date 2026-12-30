@@ -825,7 +825,22 @@ static NSUInteger nsevent_pressed_buttons(id self, SEL _cmd) {
 static double nsevent_double_click_interval(id self, SEL _cmd) { return 0.5; }
 static double nsevent_key_repeat_delay(id self, SEL _cmd) { return 0.5; }
 static double nsevent_key_repeat_interval(id self, SEL _cmd) { return 0.05; }
-static CGPoint nsevent_mouse_location(id self, SEL _cmd) { return read_virtual_cursor(); }
+static CGPoint nsevent_mouse_location(id self, SEL _cmd) {
+    CGPoint pt = read_virtual_cursor();
+    // macOS NSEvent.mouseLocation uses bottom-left origin (Y increases upward),
+    // whereas CGEventGetLocation / Qt global coordinates use top-left origin.
+    CGRect b = CGRectMake(0.0, 0.0, 1024.0, 768.0);
+    Class scrCls = objc_getClass("UIScreen");
+    if (scrCls) {
+        id scr = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
+        if (scr) b = ((CGRect (*)(id, SEL))objc_msgSend)(scr, sel_registerName("bounds"));
+    }
+    const char *sf = getenv("QT_SCALE_FACTOR");
+    double scale = sf ? atof(sf) : 1.0;
+    double h = b.size.height;
+    if (scale >= 0.25 && scale <= 4.0 && h > 0.0) h /= scale;
+    return CGPointMake(pt.x, h - pt.y);
+}
 static NSUInteger nsevent_modifier_flags(id self, SEL _cmd) {
     os_unfair_lock_lock(&g_cursor_lock);
     NSUInteger m = (NSUInteger)g_rbx_modifier_flags;
@@ -2168,13 +2183,16 @@ const void *shim_CGEventCreate(const void *source) {
 
 CGPoint shim_CGEventGetLocation(const void *event) __asm__("_CGEventGetLocation");
 CGPoint shim_CGEventGetLocation(const void *event) {
+    CGPoint out;
     if (event && CFGetTypeID(event) == CFDataGetTypeID() &&
         CFDataGetLength((CFDataRef)event) == (CFIndex)sizeof(CGPoint)) {
-        CGPoint pt;
-        CFDataGetBytes((CFDataRef)event, CFRangeMake(0, sizeof(pt)), (UInt8 *)&pt);
-        return pt;
+        CFDataGetBytes((CFDataRef)event, CFRangeMake(0, sizeof(out)), (UInt8 *)&out);
+    } else {
+        out = read_virtual_cursor();
     }
-    return read_virtual_cursor();
+    static int logged = 0;
+    if (logged++ < 6) shim_log("CGEventGetLocation -> (%.1f, %.1f)", out.x, out.y);
+    return out;
 }
 
 const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType, CGPoint mouseCursorPosition, uint32_t mouseButton)
@@ -2194,6 +2212,52 @@ int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) {
         return v;
     }
     return 0;
+}
+
+double shim_CGEventGetDoubleValueField(const void *event, uint32_t field) __asm__("_CGEventGetDoubleValueField");
+double shim_CGEventGetDoubleValueField(const void *event, uint32_t field) {
+    (void)event;
+    if (field == 4 || field == 5) { // kCGMouseEventDeltaX / kCGMouseEventDeltaY
+        os_unfair_lock_lock(&g_cursor_lock);
+        double v = (field == 4) ? g_rbx_last_step_dx : g_rbx_last_step_dy;
+        os_unfair_lock_unlock(&g_cursor_lock);
+        return v;
+    }
+    return 0.0;
+}
+
+bool shim_CGEventSourceButtonState(int32_t stateID, uint32_t button) __asm__("_CGEventSourceButtonState");
+bool shim_CGEventSourceButtonState(int32_t stateID, uint32_t button) {
+    (void)stateID;
+    os_unfair_lock_lock(&g_cursor_lock);
+    uint32_t mask = g_rbx_pressed_mouse_buttons;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    bool down = (button < 32) && ((mask & (1u << button)) != 0);
+    static int logged = 0;
+    if (logged++ < 8) shim_log("CGEventSourceButtonState(btn=%u) -> %d (mask=0x%x)", button, down ? 1 : 0, mask);
+    return down;
+}
+
+uint64_t shim_CGEventSourceFlagsState(int32_t stateID) __asm__("_CGEventSourceFlagsState");
+uint64_t shim_CGEventSourceFlagsState(int32_t stateID) {
+    (void)stateID;
+    os_unfair_lock_lock(&g_cursor_lock);
+    uint64_t m = g_rbx_modifier_flags;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return m;
+}
+
+uint32_t shim_GetCurrentButtonState(void) __asm__("_GetCurrentButtonState");
+uint32_t shim_GetCurrentButtonState(void) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    uint32_t mask = g_rbx_pressed_mouse_buttons;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return mask;
+}
+
+uint32_t shim_GetCurrentEventButtonState(void) __asm__("_GetCurrentEventButtonState");
+uint32_t shim_GetCurrentEventButtonState(void) {
+    return shim_GetCurrentButtonState();
 }
 
 bool shim_CGEventSourceKeyState(int32_t stateID, uint16_t key) __asm__("_CGEventSourceKeyState");
@@ -2241,6 +2305,10 @@ void shim_CGGetLastMouseDelta(int32_t *deltaX, int32_t *deltaY) {
     g_rbx_mouse_delta_x = 0.0;
     g_rbx_mouse_delta_y = 0.0;
     os_unfair_lock_unlock(&g_cursor_lock);
+    static int logged = 0;
+    if ((dx != 0 || dy != 0) && logged++ < 8) {
+        shim_log("CGGetLastMouseDelta -> (%d, %d)", dx, dy);
+    }
     if (deltaX) *deltaX = dx;
     if (deltaY) *deltaY = dy;
 }

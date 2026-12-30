@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QEvent>
+#include <QtCore/QEventLoop>
 #include <QtCore/QMetaObject>
 #include <QtCore/QPoint>
 #include <QtCore/QPointF>
@@ -377,6 +378,7 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
     }
     QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
                                              Qt::NoModifier, Qt::MouseEventNotSynthesized);
+    QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::AllEvents);
 }
 
 static void rbx_send_wheel(int deltaY) {
@@ -538,6 +540,26 @@ static void rbx_send_wheel(int deltaY) {
     UITouch *touch = touches.anyObject;
     if (!touch) return;
     QWindow *w = rbx_find_viewport_window();
+    static bool dumpedWins = false;
+    if (!dumpedWins) {
+        dumpedWins = true;
+        const auto all = QGuiApplication::allWindows();
+        fprintf(stderr, "mobile_ctrl: lookPad target=%p allWindows=%d\n", (void *)w, (int)all.size());
+        for (QWindow *cw : all) {
+            if (!cw) continue;
+            QByteArray nm = cw->objectName().toUtf8();
+            const char *vcls = "nil";
+            if (WId wid = cw->winId()) {
+                UIView *v = (__bridge UIView *)(void *)wid;
+                if ([v isKindOfClass:[UIView class]]) vcls = class_getName(object_getClass(v));
+            }
+            fprintf(stderr, "  win=%p cls=%s name=%s vis=%d exp=%d par=%p sz=%dx%d view=%s\n",
+                    (void *)cw, cw->metaObject()->className(), nm.constData(),
+                    cw->isVisible() ? 1 : 0, cw->isExposed() ? 1 : 0,
+                    (void *)cw->parent(), cw->width(), cw->height(), vcls);
+        }
+        fflush(stderr);
+    }
     if (!w) return;
     _activeTouch = touch;
     _activeWin = w;
