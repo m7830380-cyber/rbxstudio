@@ -1241,7 +1241,7 @@ static const RbxCtrlDef *rbx_ctrl_def(NSString *key) {
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];
 
-    __weak typeof(self) weakSelf = self;
+    __weak RbxMobileControlsVC *weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Action: %s", rbx_find_custom_action(chosenAction)->name]
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
