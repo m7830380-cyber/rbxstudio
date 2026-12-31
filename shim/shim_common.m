@@ -1465,9 +1465,9 @@ static void shim_view_setbg(id self, SEL _cmd, id uicol) {
 static bool is_debug_bg_rgb8(uint8_t r, uint8_t g, uint8_t b) {
     uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if ((mx - mn) < 56) return false;
+    if ((mx - mn) < 48) return false;
     // Avoid false-positiving on Roblox Studio's standard brand/selection blue (#00A2FF / #007AFF).
-    if (r < 55 && g >= 100 && g <= 190 && b >= 220) return false;
+    if (r < 30 && g >= 115 && g <= 175 && b >= 235) return false;
     return true;
 }
 static void cgimage_pixel_offsets(CGBitmapInfo bi, int *ro, int *go, int *bo, int *ao) {
@@ -1545,14 +1545,17 @@ static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, ui
     long neutralSum = 0;
     int neutralCnt = 0;
 
-    // 1. Dense scan of top tab/dock strip (y = 0..min(h,200), step 2) looking for flat runs of >=3 pixels.
-    size_t topH = h < 200 ? h : 200;
-    size_t yStepTop = (topH >= 24) ? 2 : 1;
-    for (size_t y = 0; y < topH; y += yStepTop) {
+    // Scan densely across top 480px (Retina Ribbon + Document tabs) and bottom 300px (Dock tabs),
+    // and moderately (yStep=6, xStep=2) across the middle so even 2px tab/dock spacings anywhere
+    // on a 3x Retina screen are caught.
+    size_t topH = h < 480 ? h : 480;
+    size_t botStart = (h > 300) ? (h - 300) : topH;
+    for (size_t y = 0; y < h; ) {
         size_t rowOff = y * bpr;
         if (rowOff + w * 4 > len) break;
         const uint8_t *row = bytes + rowOff;
-        for (size_t x = 0; x + 2 < w; x += 2) {
+        const uint8_t *nextRow = (y + 1 < h && (y + 1) * bpr + w * 4 <= len) ? (bytes + (y + 1) * bpr) : NULL;
+        for (size_t x = 0; x + 1 < w; x += 2) {
             const uint8_t *p = row + x * 4;
             if (checkAlpha && p[ao] < 200) continue;
             uint8_t r = p[ro], g = p[go], b = p[bo];
@@ -1564,11 +1567,16 @@ static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, ui
                 continue;
             }
             if (!is_debug_bg_rgb8(r, g, b)) continue;
-            // Require flat horizontal run (adjacent pixels within +-2) to filter out icons/text/photos.
-            const uint8_t *p1 = row + (x + 1) * 4;
-            const uint8_t *p2 = row + (x + 2) * 4;
-            if (abs((int)p1[ro] - (int)r) > 2 || abs((int)p1[go] - (int)g) > 2 || abs((int)p1[bo] - (int)b) > 2) continue;
-            if (abs((int)p2[ro] - (int)r) > 2 || abs((int)p2[go] - (int)g) > 2 || abs((int)p2[bo] - (int)b) > 2) continue;
+            // Require at least 1 flat neighbor (horizontal or vertical within +-2) to filter icons/text
+            // while still catching narrow 1-2px tab/dock spacings.
+            const uint8_t *ph = row + (x + 1) * 4;
+            bool flatH = (abs((int)ph[ro] - (int)r) <= 2 && abs((int)ph[go] - (int)g) <= 2 && abs((int)ph[bo] - (int)b) <= 2);
+            bool flatV = false;
+            if (!flatH && nextRow) {
+                const uint8_t *pv = nextRow + x * 4;
+                flatV = (abs((int)pv[ro] - (int)r) <= 2 && abs((int)pv[go] - (int)g) <= 2 && abs((int)pv[bo] - (int)b) <= 2);
+            }
+            if (!flatH && !flatV) continue;
 
             int bucket = (int)((x * 16) / w);
             if (bucket > 15) bucket = 15;
@@ -1594,53 +1602,8 @@ static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, ui
                 ncand++;
             }
         }
-    }
-
-    // 2. Full-frame 24x24 grid scan for larger uncovered dock/background areas.
-    if (h > topH) {
-        size_t gyStep = h / 24; if (gyStep < 1) gyStep = 1;
-        size_t gxStep = w / 24; if (gxStep < 1) gxStep = 1;
-        for (size_t y = topH; y < h; y += gyStep) {
-            size_t rowOff = y * bpr;
-            if (rowOff + w * 4 > len) break;
-            const uint8_t *row = bytes + rowOff;
-            for (size_t x = 0; x < w; x += gxStep) {
-                const uint8_t *p = row + x * 4;
-                if (checkAlpha && p[ao] < 200) continue;
-                uint8_t r = p[ro], g = p[go], b = p[bo];
-                uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-                uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-                if ((mx - mn) < 20) {
-                    neutralSum += ((int)r + (int)g + (int)b) / 3;
-                    neutralCnt++;
-                    continue;
-                }
-                if (!is_debug_bg_rgb8(r, g, b)) continue;
-                int bucket = (int)((x * 16) / w);
-                if (bucket > 15) bucket = 15;
-                uint8_t qbit = (uint8_t)(1u << ((x >= w / 2 ? 1 : 0) | (y >= h / 2 ? 2 : 0)));
-                int found = -1;
-                for (int c = 0; c < ncand; c++) {
-                    if (abs((int)cand[c].r - (int)r) <= 4 &&
-                        abs((int)cand[c].g - (int)g) <= 4 &&
-                        abs((int)cand[c].b - (int)b) <= 4) {
-                        found = c;
-                        break;
-                    }
-                }
-                if (found >= 0) {
-                    cand[found].hits += 4;
-                    cand[found].xmask |= (1u << bucket);
-                    cand[found].qmask |= qbit;
-                } else if (ncand < 16) {
-                    cand[ncand].r = r; cand[ncand].g = g; cand[ncand].b = b;
-                    cand[ncand].hits = 4;
-                    cand[ncand].xmask = (1u << bucket);
-                    cand[ncand].qmask = qbit;
-                    ncand++;
-                }
-            }
-        }
+        if (y < topH || y >= botStart) y += 2;
+        else y += 6;
     }
     CFRelease(data);
 
@@ -1649,9 +1612,9 @@ static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, ui
     for (int c = 0; c < ncand; c++) {
         int xregs = __builtin_popcount(cand[c].xmask);
         int quads = __builtin_popcount(cand[c].qmask);
-        // Accept if present across >= 3 horizontal regions (e.g. multiple tab spacings) with >= 20 hits,
-        // OR across >= 2 quadrants with >= 24 weighted hits.
-        bool ok = (xregs >= 3 && cand[c].hits >= 20) || (quads >= 2 && cand[c].hits >= 24) || (cand[c].hits >= 80);
+        // Accept if present across >= 2 horizontal regions (e.g. tab spacings) with >= 10 hits,
+        // OR across >= 2 quadrants with >= 16 hits, OR >= 50 hits overall.
+        bool ok = (xregs >= 2 && cand[c].hits >= 10) || (quads >= 2 && cand[c].hits >= 16) || (cand[c].hits >= 50);
         if (ok && cand[c].hits > bestScore) {
             bestScore = cand[c].hits;
             bestIdx = c;

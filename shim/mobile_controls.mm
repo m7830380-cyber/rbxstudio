@@ -95,7 +95,10 @@ static QWindow *rbx_find_viewport_window(void) {
             return fw;
         }
     }
-    // 2. Prefer any visible QWindow backed by RbxHosting_QUIView (the actual CAMetalLayer viewport).
+    // 2. Prefer any visible QWindow backed by RbxHosting_QUIView that is also a QEngineWidgetWindow,
+    //    then any other visible RbxHosting_QUIView (the actual CAMetalLayer viewport).
+    QWindow *bestEngineHosting = nullptr;
+    qint64 bestEngineHostingArea = 0;
     QWindow *bestHosting = nullptr;
     qint64 bestHostingArea = 0;
     // 3. Otherwise prefer QEngineWidgetWindow / OGRE / Viewport / Render child QWindows.
@@ -111,14 +114,18 @@ static QWindow *rbx_find_viewport_window(void) {
         QSize sz = w->size();
         if (sz.width() < 32 || sz.height() < 32) continue;
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
+        QString name = w->objectName();
         if (rbx_qwindow_is_hosting_metal(w) && rbx_qwindow_view_visible(w)) {
+            if (rbx_is_viewport_name(name) && area >= bestEngineHostingArea) {
+                bestEngineHostingArea = area;
+                bestEngineHosting = w;
+            }
             if (area >= bestHostingArea) {
                 bestHostingArea = area;
                 bestHosting = w;
             }
         }
         if (!w->isExposed() || w->parent() == nullptr) continue;
-        QString name = w->objectName();
         if (rbx_is_viewport_name(name)) {
             if (rbx_qwindow_view_visible(w)) {
                 if (area >= bestEngineArea) {
@@ -136,6 +143,7 @@ static QWindow *rbx_find_viewport_window(void) {
             }
         }
     }
+    if (bestEngineHosting) return bestEngineHosting;
     if (bestHosting) return bestHosting;
     if (bestEngine) return bestEngine;
     if (bestEngineFallback) return bestEngineFallback;
@@ -354,55 +362,24 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
     rbx_update_pressed_buttons(buttons);
     if (!w || !w->isVisible()) return;
 
-    // On iOS (libqios), QWindowSystemInterface expects native UIKit point coordinates
-    // (NOT multiplied by UIScreen.scale / devicePixelRatio!). Qt's QHighDpi::fromNativeLocalPosition
-    // divides by QHighDpiScaling::factor(w) == QT_SCALE_FACTOR, which equals view.bounds / w->size().
-    double nativeScaleX = 1.0, nativeScaleY = 1.0;
-    UIView *view = nil;
-    if (WId wid = w->winId()) {
-        UIView *v = (__bridge UIView *)(void *)wid;
-        if ([v isKindOfClass:[UIView class]] && w->width() > 0 && w->height() > 0) {
-            CGRect vb = v.bounds;
-            if (vb.size.width > 1.0 && vb.size.height > 1.0) {
-                view = v;
-                nativeScaleX = vb.size.width / (double)w->width();
-                nativeScaleY = vb.size.height / (double)w->height();
-            }
-        }
-    }
-    if (!view) {
-        if (const char *sf = getenv("QT_SCALE_FACTOR")) {
-            double s = atof(sf);
-            if (s >= 0.25 && s <= 4.0) nativeScaleX = nativeScaleY = s;
-        }
-    }
-
     QPointF global = QPointF(w->mapToGlobal(local.toPoint()));
     rbx_update_virtual_cursor(global.x(), global.y());
     QCursor::setPos(global.toPoint());
 
-    QPointF localNative(local.x() * nativeScaleX, local.y() * nativeScaleY);
-    QPointF globalNative;
-    if (view && view.window) {
-        CGPoint gp = [view convertPoint:CGPointMake(localNative.x(), localNative.y()) toView:nil];
-        globalNative = QPointF(gp.x, gp.y);
-    } else {
-        globalNative = QPointF(global.x() * nativeScaleX, global.y() * nativeScaleY);
-    }
-
     if (g_mouse_log_count < 16) {
         g_mouse_log_count++;
         QByteArray wName = w->objectName().toUtf8();
-        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) nat=(%.1f,%.1f) global=(%.1f,%.1f) ns=%.2f exp=%d win=%p(%s:%s)\n",
+        fprintf(stderr, "mobile_ctrl: mouse type=%d btn=0x%x btns=0x%x local=(%.1f,%.1f) global=(%.1f,%.1f) d=(%.1f,%.1f) exp=%d win=%p(%s:%s)\n",
                 (int)type, (unsigned)btn, (unsigned)buttons,
-                local.x(), local.y(), localNative.x(), localNative.y(),
-                global.x(), global.y(), nativeScaleX, w->isExposed() ? 1 : 0,
+                local.x(), local.y(), global.x(), global.y(), dx, dy,
+                w->isExposed() ? 1 : 0,
                 (void *)w, w->metaObject()->className(), wName.constData());
         fflush(stderr);
     }
     // Set synthetic AppKit NSEvent as [NSApp currentEvent] and invoke any registered
     // NSEvent local monitors BEFORE Qt processes the mouse event, so QEngineWidget's
-    // mousePressEvent/mouseMoveEvent sees valid [NSApp currentEvent] deltaX/deltaY/CGEvent.
+    // mousePressEvent/mouseMoveEvent sees valid [NSApp currentEvent] deltaX/deltaY/CGEvent
+    // and Studio's locked-mouse NSEvent local monitor receives deltaX/deltaY directly.
     uint64_t nsType = 0;
     NSInteger btnNum = 0;
     if (type == QEvent::MouseButtonPress) {
@@ -424,9 +401,13 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
         rbx_begin_nsevent_mouse(nsType, global.x(), global.y(), dx, dy, btnNum, nmods);
     }
 
-    QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
-                                             Qt::NoModifier, Qt::MouseEventNotSynthesized);
-    QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::AllEvents);
+    // Deliver QMouseEvent directly to the target QWindow (QEngineWidgetWindow) synchronously.
+    // On iOS (libqios), QWindowSystemInterface::handleMouseEvent misroutes/drops child QWindow
+    // mouse events through QHighDpi + top-level hit-testing, whereas direct QCoreApplication::sendEvent
+    // reliably enters QEngineWidget::mousePressEvent -> lockMouse -> NSEvent local monitor.
+    Qt::KeyboardModifiers qmods = g_shift_held ? Qt::ShiftModifier : Qt::NoModifier;
+    QMouseEvent ev(type, local, local, global, btn, buttons, qmods, Qt::MouseEventNotSynthesized);
+    QCoreApplication::sendEvent(w, &ev);
 
     if (nsType != 0) {
         rbx_end_nsevent_mouse();
