@@ -58,16 +58,38 @@ static QWindow *rbx_find_key_window(void) {
 
 static bool rbx_qwindow_view_visible(QWindow *w) {
     if (!w) return false;
+    // Check full QWindow ancestor chain: a child QWindow can report isVisible()==true
+    // even when its parent (e.g. hidden StartPageWindow) has isVisible()==false.
+    for (QWindow *p = w; p; p = p->parent()) {
+        if (!p->isVisible()) return false;
+    }
     WId wid = w->winId();
     if (!wid) return true;
     UIView *v = (__bridge UIView *)(void *)wid;
     if (![v isKindOfClass:[UIView class]]) return true;
-    return !v.hidden && v.alpha > 0.01 && v.window != nil;
+    if (v.window == nil) return false;
+    for (UIView *sv = v; sv; sv = sv.superview) {
+        if (sv.hidden || sv.alpha <= 0.01) return false;
+    }
+    return true;
 }
 
 static bool rbx_is_viewport_name(const QString &name) {
     return name.contains(QStringLiteral("QEngineWidget"), Qt::CaseInsensitive) ||
            name.contains(QStringLiteral("OGRE"), Qt::CaseInsensitive);
+}
+
+static bool rbx_is_non_viewport_plugin(const QString &name) {
+    return name.contains(QStringLiteral("StartPage"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Ribbon"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Toolbox"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Explorer"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("TerrainEditor"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Footer"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("SystemMenu"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Toolbar"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Dialog"), Qt::CaseInsensitive) ||
+           name.contains(QStringLiteral("Debugger"), Qt::CaseInsensitive);
 }
 
 static bool rbx_is_named_render(const QString &name) {
@@ -82,30 +104,31 @@ static bool rbx_qwindow_is_hosting_metal(QWindow *w) {
     if (!wid) return false;
     UIView *v = (__bridge UIView *)(void *)wid;
     if (![v isKindOfClass:[UIView class]]) return false;
+    // Use strstr rather than strncmp: KVO wraps RbxHosting_QUIView as
+    // NSKVONotifying_RbxHosting_QUIView on QEngineWidgetWindow!
     const char *cname = class_getName(object_getClass(v));
-    return cname && strncmp(cname, "RbxHosting_", 11) == 0;
+    return cname && strstr(cname, "RbxHosting_") != nullptr;
 }
 
 static QWindow *rbx_find_viewport_window(void) {
-    // 1. Prefer focused QEngineWidgetWindow / RbxHosting_ view if visible.
+    // 1. Prefer focused QEngineWidgetWindow if visibly hosted.
     if (QWindow *fw = QGuiApplication::focusWindow()) {
-        if (fw->isVisible() && fw->width() >= 32 && fw->height() >= 32 &&
+        if (fw->width() >= 32 && fw->height() >= 32 &&
             rbx_qwindow_view_visible(fw) &&
-            (rbx_qwindow_is_hosting_metal(fw) || (fw->isExposed() && rbx_is_viewport_name(fw->objectName())))) {
+            rbx_is_viewport_name(fw->objectName())) {
             return fw;
         }
     }
-    // 2. Prefer any visible QWindow backed by RbxHosting_QUIView that is also a QEngineWidgetWindow,
-    //    then any other visible RbxHosting_QUIView (the actual CAMetalLayer viewport).
+    // 2. Always prefer QEngineWidgetWindow / OGRE (with visible ancestors) over any
+    //    other RbxHosting_QUIView (StartPage, Ribbon, Toolbox, Explorer, etc.).
     QWindow *bestEngineHosting = nullptr;
     qint64 bestEngineHostingArea = 0;
-    QWindow *bestHosting = nullptr;
-    qint64 bestHostingArea = 0;
-    // 3. Otherwise prefer QEngineWidgetWindow / OGRE / Viewport / Render child QWindows.
     QWindow *bestEngine = nullptr;
     qint64 bestEngineArea = 0;
     QWindow *bestEngineFallback = nullptr;
     qint64 bestEngineFallbackArea = 0;
+    QWindow *bestHosting = nullptr;
+    qint64 bestHostingArea = 0;
     QWindow *bestNamed = nullptr;
     qint64 bestNamedArea = 0;
     const auto wins = QGuiApplication::allWindows();
@@ -115,28 +138,27 @@ static QWindow *rbx_find_viewport_window(void) {
         if (sz.width() < 32 || sz.height() < 32) continue;
         qint64 area = (qint64)sz.width() * (qint64)sz.height();
         QString name = w->objectName();
-        if (rbx_qwindow_is_hosting_metal(w) && rbx_qwindow_view_visible(w)) {
-            if (rbx_is_viewport_name(name) && area >= bestEngineHostingArea) {
+        bool viewVis = rbx_qwindow_view_visible(w);
+        bool hosting = rbx_qwindow_is_hosting_metal(w);
+        if (rbx_is_viewport_name(name)) {
+            if (viewVis && hosting && area >= bestEngineHostingArea) {
                 bestEngineHostingArea = area;
                 bestEngineHosting = w;
             }
-            if (area >= bestHostingArea) {
-                bestHostingArea = area;
-                bestHosting = w;
-            }
-        }
-        if (!w->isExposed() || w->parent() == nullptr) continue;
-        if (rbx_is_viewport_name(name)) {
-            if (rbx_qwindow_view_visible(w)) {
-                if (area >= bestEngineArea) {
-                    bestEngineArea = area;
-                    bestEngine = w;
-                }
+            if (viewVis && area >= bestEngineArea) {
+                bestEngineArea = area;
+                bestEngine = w;
             } else if (area >= bestEngineFallbackArea) {
                 bestEngineFallbackArea = area;
                 bestEngineFallback = w;
             }
-        } else if (area >= 10000 && rbx_is_named_render(name)) {
+            continue;
+        }
+        if (hosting && viewVis && !rbx_is_non_viewport_plugin(name) && area >= bestHostingArea) {
+            bestHostingArea = area;
+            bestHosting = w;
+        }
+        if (viewVis && w->isExposed() && w->parent() != nullptr && area >= 10000 && rbx_is_named_render(name)) {
             if (area >= bestNamedArea) {
                 bestNamedArea = area;
                 bestNamed = w;
@@ -144,9 +166,9 @@ static QWindow *rbx_find_viewport_window(void) {
         }
     }
     if (bestEngineHosting) return bestEngineHosting;
-    if (bestHosting) return bestHosting;
     if (bestEngine) return bestEngine;
     if (bestEngineFallback) return bestEngineFallback;
+    if (bestHosting) return bestHosting;
     if (bestNamed) return bestNamed;
     return rbx_find_key_window();
 }

@@ -1443,19 +1443,60 @@ static bool cgcolor_is_crimson(CGColorRef col) {
     if (!c || n < 3) return false;
     return is_crimson_rgbf(c[0], c[1], c[2]);
 }
+static bool is_debug_bg_rgb8(uint8_t r, uint8_t g, uint8_t b);
+static bool is_qt_view_class(id obj) {
+    if (!obj) return false;
+    const char *cname = object_getClassName(obj);
+    return cname && (strstr(cname, "QUIView") != NULL || strstr(cname, "QUIWindow") != NULL);
+}
+static bool cgcolor_is_saturated_debug(CGColorRef col, uint8_t *outR, uint8_t *outG, uint8_t *outB) {
+    if (!col) return false;
+    size_t n = CGColorGetNumberOfComponents(col);
+    const CGFloat *c = CGColorGetComponents(col);
+    if (!c || n < 3) return false;
+    if (n >= 4 && c[3] < 0.5) return false;
+    int r = (int)llround(c[0] * 255.0); if (r < 0) r = 0; if (r > 255) r = 255;
+    int g = (int)llround(c[1] * 255.0); if (g < 0) g = 0; if (g > 255) g = 255;
+    int b = (int)llround(c[2] * 255.0); if (b < 0) b = 0; if (b > 255) b = 255;
+    if (!is_debug_bg_rgb8((uint8_t)r, (uint8_t)g, (uint8_t)b)) return false;
+    if (outR) *outR = (uint8_t)r;
+    if (outG) *outG = (uint8_t)g;
+    if (outB) *outB = (uint8_t)b;
+    return true;
+}
 static IMP g_orig_layer_setbg, g_orig_layer_setcontents, g_orig_view_setbg;
 static void shim_layer_setbg(id self, SEL _cmd, CGColorRef col) {
     if (cgcolor_is_crimson(col)) {
         SHIM_ONCE("red-ui: remapped debug bg in CALayer.setBackgroundColor:");
         col = neutral_cgcolor();
+    } else if (col) {
+        id del = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("delegate"));
+        uint8_t r = 0, g = 0, b = 0;
+        if (is_qt_view_class(del) && cgcolor_is_saturated_debug(col, &r, &g, &b)) {
+            static int bg_log = 0;
+            if (bg_log++ < 10) {
+                shim_log("red-ui: remapped QUIView CALayer.setBackgroundColor rgb(%u,%u,%u) delegate=%s",
+                         r, g, b, object_getClassName(del));
+            }
+            col = neutral_cgcolor();
+        }
     }
     ((void (*)(id, SEL, CGColorRef))g_orig_layer_setbg)(self, _cmd, col);
 }
 static void shim_view_setbg(id self, SEL _cmd, id uicol) {
     if (uicol) {
         CGColorRef cg = ((CGColorRef (*)(id, SEL))objc_msgSend)(uicol, sel_registerName("CGColor"));
+        uint8_t r = 0, g = 0, b = 0;
         if (cgcolor_is_crimson(cg)) {
             SHIM_ONCE("red-ui: remapped debug bg in UIView.setBackgroundColor:");
+            uicol = ((id (*)(Class, SEL, CGColorRef))objc_msgSend)(
+                objc_getClass("UIColor"), sel_registerName("colorWithCGColor:"), neutral_cgcolor());
+        } else if (is_qt_view_class(self) && cgcolor_is_saturated_debug(cg, &r, &g, &b)) {
+            static int vbg_log = 0;
+            if (vbg_log++ < 10) {
+                shim_log("red-ui: remapped QUIView UIView.setBackgroundColor rgb(%u,%u,%u) cls=%s",
+                         r, g, b, object_getClassName(self));
+            }
             uicol = ((id (*)(Class, SEL, CGColorRef))objc_msgSend)(
                 objc_getClass("UIColor"), sel_registerName("colorWithCGColor:"), neutral_cgcolor());
         }
@@ -1612,9 +1653,8 @@ static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, ui
     for (int c = 0; c < ncand; c++) {
         int xregs = __builtin_popcount(cand[c].xmask);
         int quads = __builtin_popcount(cand[c].qmask);
-        // Accept if present across >= 2 horizontal regions (e.g. tab spacings) with >= 10 hits,
-        // OR across >= 2 quadrants with >= 16 hits, OR >= 50 hits overall.
-        bool ok = (xregs >= 2 && cand[c].hits >= 10) || (quads >= 2 && cand[c].hits >= 16) || (cand[c].hits >= 50);
+        // Require broad spatial spread so small colored UI icons/buttons cannot poison the cache.
+        bool ok = (xregs >= 3 && cand[c].hits >= 30) || (quads >= 3 && cand[c].hits >= 40);
         if (ok && cand[c].hits > bestScore) {
             bestScore = cand[c].hits;
             bestIdx = c;
@@ -1702,32 +1742,73 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
     CGContextRelease(ctx);
     return out;
 }
+// Remap tiny stretched CGImages (1x1, 2x1, 4x2, 8x4, etc.) set as contents on large CALayers.
+// Observed on device: Studio/Qt sets 1x1..8x4 CGImages containing uninitialized heap-pointer
+// pixels (which blink different random colors while loading and settle on one solid color)
+// stretched across large Qt layers. Replace every saturated pixel with neutral #ECEDF0 without
+// locking a single cached color so changing/blinking colors are all cleaned.
+static CGImageRef remap_tiny_stretched_cgimage(CGImageRef img, id layer, CGRect lb) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    if (w == 0 || h == 0 || w > 16 || h > 16) return NULL;
+    static CGColorSpaceRef cs;
+    static dispatch_once_t csOnce;
+    dispatch_once(&csOnce, ^{ cs = CGColorSpaceCreateDeviceRGB(); });
+    const CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
+    if (!ctx) return NULL;
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+    uint32_t *px = (uint32_t *)CGBitmapContextGetData(ctx);
+    if (!px) { CGContextRelease(ctx); return NULL; }
+    size_t total = w * h;
+    bool changed = false;
+    uint8_t sampleR = 0, sampleG = 0, sampleB = 0;
+    for (size_t i = 0; i < total; i++) {
+        uint32_t v = px[i];
+        uint8_t a = (uint8_t)((v >> 24) & 0xFF);
+        if (a < 32) continue;
+        uint8_t b = (uint8_t)(v & 0xFF);
+        uint8_t g = (uint8_t)((v >> 8) & 0xFF);
+        uint8_t r = (uint8_t)((v >> 16) & 0xFF);
+        if (is_debug_bg_rgb8(r, g, b)) {
+            if (!changed) { sampleR = r; sampleG = g; sampleB = b; }
+            px[i] = (v & 0xFF000000u) | 0x00ECEDF0u;
+            changed = true;
+        }
+    }
+    if (!changed) {
+        CGContextRelease(ctx);
+        return NULL;
+    }
+    static int tiny_log = 0;
+    if (tiny_log++ < 10) {
+        id del = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("delegate"));
+        shim_log("red-ui: remapped tiny %zux%zu CGImage rgb(%u,%u,%u) -> #ECEDF0 on layer(%.0fx%.0f del=%s)",
+                 w, h, sampleR, sampleG, sampleB, lb.size.width, lb.size.height,
+                 del ? object_getClassName(del) : "nil");
+    }
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
 static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
     if (contents) {
         bool isCG = (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID());
-        if (getenv("RBXPORT_SYNTH_AUTH")) {
-            static int seen_cnt = 0;
-            if (isCG) {
-                size_t w = CGImageGetWidth((__bridge CGImageRef)contents);
-                size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
-                if (w >= 300 && h >= 200 && seen_cnt < 3) {
-                    seen_cnt++;
-                    shim_log("red-ui: setContents CGImage %zux%zu bpp=%zu bpc=%zu",
-                             w, h, CGImageGetBitsPerPixel((__bridge CGImageRef)contents),
-                             CGImageGetBitsPerComponent((__bridge CGImageRef)contents));
-                }
-            } else if (seen_cnt < 3) {
-                seen_cnt++;
-                shim_log("red-ui: setContents non-CGImage class=%s", object_getClassName(contents));
-            }
-        }
         if (isCG) {
             size_t w = CGImageGetWidth((__bridge CGImageRef)contents);
             size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
-            bool hasCached = (atomic_load(&g_cached_debug_rgb) != 0);
             CGRect lb = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+            if (w <= 16 && h <= 16 && lb.size.width >= 64.0 && lb.size.height >= 16.0) {
+                CGImageRef fixed = remap_tiny_stretched_cgimage((__bridge CGImageRef)contents, self, lb);
+                if (fixed) {
+                    ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
+                    CGImageRelease(fixed);
+                    return;
+                }
+            }
+            bool hasCached = (atomic_load(&g_cached_debug_rgb) != 0);
             bool detectLayer = (w >= 200 && h >= 16) || (lb.size.width >= 200.0 && lb.size.height >= 16.0);
-            if ((hasCached && w >= 16 && h >= 8) || detectLayer) {
+            if ((hasCached && w >= 16 && h >= 8) || (detectLayer && w >= 16 && h >= 8)) {
                 CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents, detectLayer);
                 if (fixed) {
                     ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
@@ -1739,37 +1820,42 @@ static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
     }
     ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, contents);
 }
+static int g_layer_diag_lines = 0;
 static void dump_layer_tree_once(id layer, int depth) {
-    if (!layer || depth > 8) return;
+    if (!layer || depth > 8 || g_layer_diag_lines >= 35) return;
     CGRect f = ((CGRect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("frame"));
     if (f.size.width < 4 || f.size.height < 4) return;
     CGColorRef bg = ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, sel_registerName("backgroundColor"));
     id contents = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("contents"));
-    char bgbuf[64] = "none";
-    if (bg && CGColorGetNumberOfComponents(bg) >= 3) {
-        const CGFloat *c = CGColorGetComponents(bg);
-        snprintf(bgbuf, sizeof bgbuf, "rgb(%.0f,%.0f,%.0f)", c[0]*255, c[1]*255, c[2]*255);
-    }
-    char cbuf[96] = "no";
-    if (contents) {
-        if (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
-            CGImageRef ci = (__bridge CGImageRef)contents;
-            snprintf(cbuf, sizeof cbuf, "CGImage(%zux%zu)", CGImageGetWidth(ci), CGImageGetHeight(ci));
-        } else {
-            snprintf(cbuf, sizeof cbuf, "%s", object_getClassName(contents));
+    id del = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("delegate"));
+    if ((f.size.width >= 150 && f.size.height >= 20) && (bg || contents)) {
+        char bgbuf[64] = "none";
+        if (bg && CGColorGetNumberOfComponents(bg) >= 3) {
+            const CGFloat *c = CGColorGetComponents(bg);
+            snprintf(bgbuf, sizeof bgbuf, "rgb(%.0f,%.0f,%.0f)", c[0]*255, c[1]*255, c[2]*255);
         }
+        char cbuf[96] = "no";
+        if (contents) {
+            if (CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+                CGImageRef ci = (__bridge CGImageRef)contents;
+                snprintf(cbuf, sizeof cbuf, "CGImage(%zux%zu bpp=%zu)",
+                         CGImageGetWidth(ci), CGImageGetHeight(ci), CGImageGetBitsPerPixel(ci));
+            } else {
+                snprintf(cbuf, sizeof cbuf, "%s", object_getClassName(contents));
+            }
+        }
+        g_layer_diag_lines++;
+        shim_log("layer[%d] %s del=%s frame=(%.0f,%.0f %.0fx%.0f) bg=%s contents=%s",
+                 depth, object_getClassName(layer), del ? object_getClassName(del) : "nil",
+                 f.origin.x, f.origin.y, f.size.width, f.size.height, bgbuf, cbuf);
     }
-    shim_log("layer[%d] %s frame=(%.0f,%.0f %.0fx%.0f) bg=%s contents=%s",
-             depth, object_getClassName(layer), f.origin.x, f.origin.y, f.size.width, f.size.height,
-             bgbuf, cbuf);
     NSArray *subs = ((NSArray *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("sublayers"));
     for (id s in subs) dump_layer_tree_once(s, depth + 1);
 }
 static void schedule_layer_diag(void) {
-    if (!getenv("RBXPORT_SYNTH_AUTH")) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             Class appCls = NSClassFromString(@"UIApplication");
             if (!appCls) return;
             id app = ((id (*)(Class, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
