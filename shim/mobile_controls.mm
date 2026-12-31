@@ -325,17 +325,27 @@ static bool rbx_consume_cursor_warp(double *gx, double *gy) {
     return fn ? fn(gx, gy) : false;
 }
 
-static void rbx_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
-                                       double dx, double dy,
-                                       NSInteger buttonNumber, uint64_t mods) {
+static void rbx_begin_nsevent_mouse(uint64_t nsType, double gx, double gy,
+                                    double dx, double dy,
+                                    NSInteger buttonNumber, uint64_t mods) {
     static void (*fn)(uint64_t, double, double, double, double, NSInteger, uint64_t) = nullptr;
     static bool lookedUp = false;
     if (!lookedUp) {
         lookedUp = true;
         fn = (void (*)(uint64_t, double, double, double, double, NSInteger, uint64_t))
-            dlsym(RTLD_DEFAULT, "rbxport_dispatch_nsevent_mouse");
+            dlsym(RTLD_DEFAULT, "rbxport_begin_nsevent_mouse");
     }
     if (fn) fn(nsType, gx, gy, dx, dy, buttonNumber, mods);
+}
+
+static void rbx_end_nsevent_mouse(void) {
+    static void (*fn)(void) = nullptr;
+    static bool lookedUp = false;
+    if (!lookedUp) {
+        lookedUp = true;
+        fn = (void (*)(void))dlsym(RTLD_DEFAULT, "rbxport_end_nsevent_mouse");
+    }
+    if (fn) fn();
 }
 
 static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
@@ -390,13 +400,9 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
                 (void *)w, w->metaObject()->className(), wName.constData());
         fflush(stderr);
     }
-    QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
-                                             Qt::NoModifier, Qt::MouseEventNotSynthesized);
-    QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::AllEvents);
-
-    // Also deliver synthetic AppKit NSEvent to Studio's registered NSEvent local monitors
-    // (RobloxStudioCore uses +[NSEvent addLocalMonitorForEventsMatchingMask:handler:] with
-    // [event deltaX]/[event deltaY]/[event CGEvent] for 3D viewport camera look/pan).
+    // Set synthetic AppKit NSEvent as [NSApp currentEvent] and invoke any registered
+    // NSEvent local monitors BEFORE Qt processes the mouse event, so QEngineWidget's
+    // mousePressEvent/mouseMoveEvent sees valid [NSApp currentEvent] deltaX/deltaY/CGEvent.
     uint64_t nsType = 0;
     NSInteger btnNum = 0;
     if (type == QEvent::MouseButtonPress) {
@@ -415,7 +421,15 @@ static void rbx_send_mouse(QWindow *w, QEvent::Type type, const QPointF &local,
     }
     if (nsType != 0) {
         uint64_t nmods = g_shift_held ? 0x020000ULL : 0ULL;
-        rbx_dispatch_nsevent_mouse(nsType, global.x(), global.y(), dx, dy, btnNum, nmods);
+        rbx_begin_nsevent_mouse(nsType, global.x(), global.y(), dx, dy, btnNum, nmods);
+    }
+
+    QWindowSystemInterface::handleMouseEvent(w, localNative, globalNative, buttons, btn, type,
+                                             Qt::NoModifier, Qt::MouseEventNotSynthesized);
+    QWindowSystemInterface::flushWindowSystemEvents(QEventLoop::AllEvents);
+
+    if (nsType != 0) {
+        rbx_end_nsevent_mouse();
     }
 }
 

@@ -818,6 +818,7 @@ static double g_rbx_mouse_delta_x = 0.0;
 static double g_rbx_mouse_delta_y = 0.0;
 static double g_rbx_last_step_dx = 0.0;
 static double g_rbx_last_step_dy = 0.0;
+static int64_t g_rbx_last_button_number = 0;
 
 static CGPoint read_virtual_cursor(void) {
     os_unfair_lock_lock(&g_cursor_lock);
@@ -1048,28 +1049,13 @@ static void nsevent_remove_monitor(id self, SEL _cmd, id token) {
     shim_log("NSEvent removeMonitor: token=%llu", (unsigned long long)tid);
 }
 
-void rbxport_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
-                                    double dx, double dy,
-                                    NSInteger buttonNumber, uint64_t mods) {
-    if (nsType >= 64) return;
-    uint64_t bit = (1ULL << nsType);
-    NSMutableArray<RbxNSEventMonitorHandler> *matched = nil;
-    os_unfair_lock_lock(&g_cursor_lock);
-    if (g_nsevent_monitors.count > 0) {
-        matched = [NSMutableArray arrayWithCapacity:g_nsevent_monitors.count];
-        for (RbxNSEventMonitorEntry *e in g_nsevent_monitors) {
-            if ((e.mask & bit) != 0 && e.handler) {
-                [matched addObject:e.handler];
-            }
-        }
-    }
-    os_unfair_lock_unlock(&g_cursor_lock);
-    if (!matched || matched.count == 0) return;
-
+static id rbx_make_synth_nsevent(uint64_t nsType, double gx, double gy,
+                                 double dx, double dy,
+                                 NSInteger buttonNumber, uint64_t mods) {
     Class evCls = objc_getClass("NSEvent");
-    if (!evCls) return;
+    if (!evCls) return nil;
     id ev = [[evCls alloc] init];
-    if (!ev) return;
+    if (!ev) return nil;
 
     // Compute bottom-left Y for NSEvent.locationInWindow.
     double h = 768.0;
@@ -1100,21 +1086,63 @@ void rbxport_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
     objc_setAssociatedObject(ev, &kRbxSynthEventDataKey,
                              [NSData dataWithBytes:&d length:sizeof(d)],
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return ev;
+}
+
+void rbxport_begin_nsevent_mouse(uint64_t nsType, double gx, double gy,
+                                 double dx, double dy,
+                                 NSInteger buttonNumber, uint64_t mods) {
+    if (nsType == 0 || nsType >= 64) return;
+    os_unfair_lock_lock(&g_cursor_lock);
+    g_rbx_last_step_dx = dx;
+    g_rbx_last_step_dy = dy;
+    g_rbx_last_button_number = (int64_t)buttonNumber;
+    os_unfair_lock_unlock(&g_cursor_lock);
+
+    id ev = rbx_make_synth_nsevent(nsType, gx, gy, dx, dy, buttonNumber, mods);
+    if (!ev) return;
+    g_current_nsevent = ev;
+
+    uint64_t bit = (1ULL << nsType);
+    NSMutableArray<RbxNSEventMonitorHandler> *matched = nil;
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (g_nsevent_monitors.count > 0) {
+        matched = [NSMutableArray arrayWithCapacity:g_nsevent_monitors.count];
+        for (RbxNSEventMonitorEntry *e in g_nsevent_monitors) {
+            if ((e.mask & bit) != 0 && e.handler) {
+                [matched addObject:e.handler];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_cursor_lock);
 
     static int logged = 0;
     if (logged++ < 12) {
-        shim_log("NSEvent dispatch type=%llu pos=(%.1f,%.1f) delta=(%.1f,%.1f) btn=%ld monitors=%lu",
-                 (unsigned long long)nsType, gx, gy, dx, dy, (long)buttonNumber, (unsigned long)matched.count);
+        shim_log("NSEvent begin type=%llu pos=(%.1f,%.1f) delta=(%.1f,%.1f) btn=%ld monitors=%lu",
+                 (unsigned long long)nsType, gx, gy, dx, dy, (long)buttonNumber,
+                 (unsigned long)(matched ? matched.count : 0));
     }
 
-    id prev = g_current_nsevent;
-    g_current_nsevent = ev;
-    for (RbxNSEventMonitorHandler hdl in matched) {
-        id res = hdl(ev);
-        if (!res) break;
-        ev = res;
+    if (matched && matched.count > 0) {
+        id cur = ev;
+        for (RbxNSEventMonitorHandler hdl in matched) {
+            id res = hdl(cur);
+            if (!res) break;
+            cur = res;
+        }
+        g_current_nsevent = cur;
     }
-    g_current_nsevent = prev;
+}
+
+void rbxport_end_nsevent_mouse(void) {
+    g_current_nsevent = nil;
+}
+
+void rbxport_dispatch_nsevent_mouse(uint64_t nsType, double gx, double gy,
+                                    double dx, double dy,
+                                    NSInteger buttonNumber, uint64_t mods) {
+    rbxport_begin_nsevent_mouse(nsType, gx, gy, dx, dy, buttonNumber, mods);
+    rbxport_end_nsevent_mouse();
 }
 
 static id nsapp_shared(id self, SEL _cmd) {
@@ -1124,7 +1152,14 @@ static id nsapp_shared(id self, SEL _cmd) {
 }
 static id nsapp_current_event(id self, SEL _cmd) {
     (void)self; (void)_cmd;
+    static int logged = 0;
+    if (logged++ < 8) {
+        shim_log("NSApp currentEvent -> %p", (__bridge void *)g_current_nsevent);
+    }
     return g_current_nsevent;
+}
+static void nsapp_send_event(id self, SEL _cmd, id ev) {
+    (void)self; (void)_cmd; (void)ev;
 }
 
 static void hook_nsevent_class(Class c) {
@@ -1173,11 +1208,26 @@ static void hook_nsevent(void) {
                 class_replaceMethod(ac, sel_registerName("currentEvent"), (IMP)nsapp_current_event, "@@:");
                 class_replaceMethod(ac, sel_registerName("keyWindow"), (IMP)nsevent_inst_window, "@@:");
                 class_replaceMethod(ac, sel_registerName("mainWindow"), (IMP)nsevent_inst_window, "@@:");
+                class_replaceMethod(ac, sel_registerName("sendEvent:"), (IMP)nsapp_send_event, "v@:@");
+                if (!g_nsapp_singleton) g_nsapp_singleton = [[ac alloc] init];
             }
         }
         free(list);
     }
     if (!hooked) hook_nsevent_class(objc_getClass("NSEvent"));
+    // RobloxStudioCore imports the global _NSApp variable (not +[NSApplication sharedApplication]).
+    // Populate it so [NSApp currentEvent] / [NSApp keyWindow] / [NSApp mainWindow] are non-nil.
+    void **nsapp_ptr = (void **)dlsym(RTLD_DEFAULT, "NSApp");
+    if (nsapp_ptr && !*nsapp_ptr) {
+        if (!g_nsapp_singleton) {
+            Class ac = objc_getClass("NSApplication");
+            if (ac) g_nsapp_singleton = [[ac alloc] init];
+        }
+        if (g_nsapp_singleton) {
+            *nsapp_ptr = (void *)CFBridgingRetain(g_nsapp_singleton);
+            shim_log("NSApp global initialized -> %p", *nsapp_ptr);
+        }
+    }
 }
 static CGRect nsview_zero_rect(id self, SEL _cmd) { return CGRectZero; }
 static double nsview_one_double(id self, SEL _cmd) { return 1.0; }
@@ -1359,6 +1409,7 @@ static void view_set_layer(id self, SEL _cmd, id layer) {
 // (#ECEDF0) across ALL CALayer.contents CGImages (including small tab/dock layers and narrow gaps),
 // CALayer/UIView backgroundColor, and Metal render pass clearColor.
 static _Atomic uint32_t g_cached_debug_rgb = 0; // 0 = unknown; else 0x01000000u | (r<<16) | (g<<8) | b
+static _Atomic int g_cached_debug_misses = 0;
 
 static inline bool is_crimson_rgbf(double r, double g, double b) {
     if (r >= 0.77 && r <= 0.85 && g >= 0.05 && g <= 0.14 && b >= 0.24 && b <= 0.33) return true;
@@ -1414,9 +1465,27 @@ static void shim_view_setbg(id self, SEL _cmd, id uicol) {
 static bool is_debug_bg_rgb8(uint8_t r, uint8_t g, uint8_t b) {
     uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    // Exclude neutral whites/grays/blacks of Studio Light & Dark themes, but allow
-    // pastels, mid-tones, and dark saturated hues (not just neon colors).
-    return (mx - mn) >= 44;
+    if ((mx - mn) < 56) return false;
+    // Avoid false-positiving on Roblox Studio's standard brand/selection blue (#00A2FF / #007AFF).
+    if (r < 55 && g >= 100 && g <= 190 && b >= 220) return false;
+    return true;
+}
+static void cgimage_pixel_offsets(CGBitmapInfo bi, int *ro, int *go, int *bo, int *ao) {
+    uint32_t order = bi & kCGBitmapByteOrderMask;
+    uint32_t alpha = bi & kCGBitmapAlphaInfoMask;
+    if (order == kCGBitmapByteOrder32Little) {
+        if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
+            *bo = 0; *go = 1; *ro = 2; *ao = 3; // BGRA
+        } else {
+            *ao = 0; *bo = 1; *go = 2; *ro = 3; // ABGR
+        }
+    } else {
+        if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
+            *ao = 0; *ro = 1; *go = 2; *bo = 3; // ARGB
+        } else {
+            *ro = 0; *go = 1; *bo = 2; *ao = 3; // RGBA
+        }
+    }
 }
 static bool cgimage_has_rgb_fast(CGImageRef img, int tr, int tg, int tb) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
@@ -1428,26 +1497,9 @@ static bool cgimage_has_rgb_fast(CGImageRef img, int tr, int tg, int tb) {
             const uint8_t *bytes = CFDataGetBytePtr(data);
             size_t len = (size_t)CFDataGetLength(data);
             size_t bpr = CGImageGetBytesPerRow(img);
-            CGBitmapInfo bi = CGImageGetBitmapInfo(img);
-            uint32_t order = bi & kCGBitmapByteOrderMask;
-            uint32_t alpha = bi & kCGBitmapAlphaInfoMask;
-            // Determine R, G, B byte offsets within each 4-byte pixel.
-            int ro = 0, go = 1, bo = 2;
-            if (order == kCGBitmapByteOrder32Little) {
-                if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
-                    bo = 0; go = 1; ro = 2; // BGRA (QImage::toCGImage standard)
-                } else {
-                    ro = 3; go = 2; bo = 1; // ABGR
-                }
-            } else {
-                if (alpha == kCGImageAlphaPremultipliedFirst || alpha == kCGImageAlphaFirst || alpha == kCGImageAlphaNoneSkipFirst) {
-                    ro = 1; go = 2; bo = 3; // ARGB
-                } else {
-                    ro = 0; go = 1; bo = 2; // RGBA
-                }
-            }
+            int ro, go, bo, ao;
+            cgimage_pixel_offsets(CGImageGetBitmapInfo(img), &ro, &go, &bo, &ao);
             bool found = false;
-            // Stride 2 in X and Y hits any >=2px tab/dock gap in <0.2ms on ARM64.
             size_t stepY = (h >= 32) ? 2 : 1;
             size_t stepX = (w >= 32) ? 2 : 1;
             for (size_t y = 0; y < h && !found; y += stepY) {
@@ -1466,7 +1518,153 @@ static bool cgimage_has_rgb_fast(CGImageRef img, int tr, int tg, int tb) {
             return found;
         }
     }
-    return true; // Unknown pixel layout: let CGBitmapContext path check/remap.
+    return true;
+}
+// Detect a flat, saturated per-launch debug background color in raw 32bpp CGImage pixels.
+// Scans both the top 200px tab/ribbon strip (catching 2-8px tab spacings) and a 24x24 full-frame grid.
+static bool detect_debug_bg_raw(CGImageRef img, uint8_t *outR, uint8_t *outG, uint8_t *outB,
+                                bool *outDarkTheme, int *outHits, int *outRegions) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    if (w < 16 || h < 8) return false;
+    if (CGImageGetBitsPerComponent(img) != 8 || CGImageGetBitsPerPixel(img) != 32) return false;
+    CGDataProviderRef dp = CGImageGetDataProvider(img);
+    CFDataRef data = dp ? CGDataProviderCopyData(dp) : NULL;
+    if (!data) return false;
+    const uint8_t *bytes = CFDataGetBytePtr(data);
+    size_t len = (size_t)CFDataGetLength(data);
+    size_t bpr = CGImageGetBytesPerRow(img);
+    int ro, go, bo, ao;
+    CGBitmapInfo bi = CGImageGetBitmapInfo(img);
+    uint32_t alphaInfo = bi & kCGBitmapAlphaInfoMask;
+    bool checkAlpha = (alphaInfo != kCGImageAlphaNone && alphaInfo != kCGImageAlphaNoneSkipFirst &&
+                       alphaInfo != kCGImageAlphaNoneSkipLast);
+    cgimage_pixel_offsets(bi, &ro, &go, &bo, &ao);
+
+    struct { uint8_t r, g, b; int hits; uint32_t xmask; uint8_t qmask; } cand[16];
+    int ncand = 0;
+    long neutralSum = 0;
+    int neutralCnt = 0;
+
+    // 1. Dense scan of top tab/dock strip (y = 0..min(h,200), step 2) looking for flat runs of >=3 pixels.
+    size_t topH = h < 200 ? h : 200;
+    size_t yStepTop = (topH >= 24) ? 2 : 1;
+    for (size_t y = 0; y < topH; y += yStepTop) {
+        size_t rowOff = y * bpr;
+        if (rowOff + w * 4 > len) break;
+        const uint8_t *row = bytes + rowOff;
+        for (size_t x = 0; x + 2 < w; x += 2) {
+            const uint8_t *p = row + x * 4;
+            if (checkAlpha && p[ao] < 200) continue;
+            uint8_t r = p[ro], g = p[go], b = p[bo];
+            uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            if ((mx - mn) < 20) {
+                neutralSum += ((int)r + (int)g + (int)b) / 3;
+                neutralCnt++;
+                continue;
+            }
+            if (!is_debug_bg_rgb8(r, g, b)) continue;
+            // Require flat horizontal run (adjacent pixels within +-2) to filter out icons/text/photos.
+            const uint8_t *p1 = row + (x + 1) * 4;
+            const uint8_t *p2 = row + (x + 2) * 4;
+            if (abs((int)p1[ro] - (int)r) > 2 || abs((int)p1[go] - (int)g) > 2 || abs((int)p1[bo] - (int)b) > 2) continue;
+            if (abs((int)p2[ro] - (int)r) > 2 || abs((int)p2[go] - (int)g) > 2 || abs((int)p2[bo] - (int)b) > 2) continue;
+
+            int bucket = (int)((x * 16) / w);
+            if (bucket > 15) bucket = 15;
+            uint8_t qbit = (uint8_t)(1u << ((x >= w / 2 ? 1 : 0) | (y >= h / 2 ? 2 : 0)));
+            int found = -1;
+            for (int c = 0; c < ncand; c++) {
+                if (abs((int)cand[c].r - (int)r) <= 4 &&
+                    abs((int)cand[c].g - (int)g) <= 4 &&
+                    abs((int)cand[c].b - (int)b) <= 4) {
+                    found = c;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                cand[found].hits++;
+                cand[found].xmask |= (1u << bucket);
+                cand[found].qmask |= qbit;
+            } else if (ncand < 16) {
+                cand[ncand].r = r; cand[ncand].g = g; cand[ncand].b = b;
+                cand[ncand].hits = 1;
+                cand[ncand].xmask = (1u << bucket);
+                cand[ncand].qmask = qbit;
+                ncand++;
+            }
+        }
+    }
+
+    // 2. Full-frame 24x24 grid scan for larger uncovered dock/background areas.
+    if (h > topH) {
+        size_t gyStep = h / 24; if (gyStep < 1) gyStep = 1;
+        size_t gxStep = w / 24; if (gxStep < 1) gxStep = 1;
+        for (size_t y = topH; y < h; y += gyStep) {
+            size_t rowOff = y * bpr;
+            if (rowOff + w * 4 > len) break;
+            const uint8_t *row = bytes + rowOff;
+            for (size_t x = 0; x < w; x += gxStep) {
+                const uint8_t *p = row + x * 4;
+                if (checkAlpha && p[ao] < 200) continue;
+                uint8_t r = p[ro], g = p[go], b = p[bo];
+                uint8_t mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                uint8_t mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                if ((mx - mn) < 20) {
+                    neutralSum += ((int)r + (int)g + (int)b) / 3;
+                    neutralCnt++;
+                    continue;
+                }
+                if (!is_debug_bg_rgb8(r, g, b)) continue;
+                int bucket = (int)((x * 16) / w);
+                if (bucket > 15) bucket = 15;
+                uint8_t qbit = (uint8_t)(1u << ((x >= w / 2 ? 1 : 0) | (y >= h / 2 ? 2 : 0)));
+                int found = -1;
+                for (int c = 0; c < ncand; c++) {
+                    if (abs((int)cand[c].r - (int)r) <= 4 &&
+                        abs((int)cand[c].g - (int)g) <= 4 &&
+                        abs((int)cand[c].b - (int)b) <= 4) {
+                        found = c;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    cand[found].hits += 4;
+                    cand[found].xmask |= (1u << bucket);
+                    cand[found].qmask |= qbit;
+                } else if (ncand < 16) {
+                    cand[ncand].r = r; cand[ncand].g = g; cand[ncand].b = b;
+                    cand[ncand].hits = 4;
+                    cand[ncand].xmask = (1u << bucket);
+                    cand[ncand].qmask = qbit;
+                    ncand++;
+                }
+            }
+        }
+    }
+    CFRelease(data);
+
+    int bestIdx = -1;
+    int bestScore = 0;
+    for (int c = 0; c < ncand; c++) {
+        int xregs = __builtin_popcount(cand[c].xmask);
+        int quads = __builtin_popcount(cand[c].qmask);
+        // Accept if present across >= 3 horizontal regions (e.g. multiple tab spacings) with >= 20 hits,
+        // OR across >= 2 quadrants with >= 24 weighted hits.
+        bool ok = (xregs >= 3 && cand[c].hits >= 20) || (quads >= 2 && cand[c].hits >= 24) || (cand[c].hits >= 80);
+        if (ok && cand[c].hits > bestScore) {
+            bestScore = cand[c].hits;
+            bestIdx = c;
+        }
+    }
+    if (bestIdx < 0) return false;
+    *outR = cand[bestIdx].r;
+    *outG = cand[bestIdx].g;
+    *outB = cand[bestIdx].b;
+    *outDarkTheme = (neutralCnt > 20 && (neutralSum / neutralCnt) < 110);
+    *outHits = cand[bestIdx].hits;
+    *outRegions = __builtin_popcount(cand[bestIdx].xmask);
+    return true;
 }
 static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
     size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
@@ -1478,65 +1676,40 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
 
     uint32_t cached = atomic_load(&g_cached_debug_rgb);
     uint8_t tr = 0, tg = 0, tb = 0;
+    bool darkTheme = false;
     bool justDetected = false;
 
     if (cached != 0) {
         tr = (uint8_t)((cached >> 16) & 0xFF);
         tg = (uint8_t)((cached >> 8) & 0xFF);
         tb = (uint8_t)(cached & 0xFF);
-        if (!cgimage_has_rgb_fast(img, (int)tr, (int)tg, (int)tb)) return NULL;
-    } else if (allowDetect) {
-        // Format-agnostic O(1) 16x16 probe via CGBitmapContext to detect the launch debug color.
-        enum { P = 16, PN = P * P };
-        uint32_t probe[PN];
-        memset(probe, 0, sizeof(probe));
-        CGContextRef pctx = CGBitmapContextCreate(probe, P, P, 8, P * 4, cs, bi);
-        if (!pctx) return NULL;
-        CGContextSetInterpolationQuality(pctx, kCGInterpolationNone);
-        CGContextSetBlendMode(pctx, kCGBlendModeCopy);
-        CGContextDrawImage(pctx, CGRectMake(0, 0, P, P), img);
-        CGContextRelease(pctx);
-
-        int bestCnt = 0;
-        int bestQuads = 0;
-        for (int i = 0; i < PN; i++) {
-            uint32_t v = probe[i];
-            uint8_t b = (uint8_t)(v & 0xFF);
-            uint8_t g = (uint8_t)((v >> 8) & 0xFF);
-            uint8_t r = (uint8_t)((v >> 16) & 0xFF);
-            if (!is_debug_bg_rgb8(r, g, b)) continue;
-            int cnt = 0;
-            unsigned qmask = 0;
-            for (int j = 0; j < PN; j++) {
-                uint32_t vj = probe[j];
-                int bj = (int)(vj & 0xFF);
-                int gj = (int)((vj >> 8) & 0xFF);
-                int rj = (int)((vj >> 16) & 0xFF);
-                if (abs(rj - (int)r) <= 4 && abs(gj - (int)g) <= 4 && abs(bj - (int)b) <= 4) {
-                    cnt++;
-                    int qx = (j % P) >= (P / 2) ? 1 : 0;
-                    int qy = (j / P) >= (P / 2) ? 2 : 0;
-                    qmask |= (1u << (qx | qy));
-                }
-            }
-            int quads = __builtin_popcount(qmask);
-            if (cnt > bestCnt) {
-                bestCnt = cnt;
-                bestQuads = quads;
-                tr = r; tg = g; tb = b;
+        darkTheme = ((cached & 0x02000000u) != 0);
+        if (cgimage_has_rgb_fast(img, (int)tr, (int)tg, (int)tb)) {
+            atomic_store(&g_cached_debug_misses, 0);
+        } else {
+            // If cached color disappears across many large frames (e.g. Start Page -> Editor),
+            // clear cache so the real Editor debug color can be detected.
+            if (allowDetect && atomic_fetch_add(&g_cached_debug_misses, 1) >= 30) {
+                atomic_store(&g_cached_debug_rgb, 0);
+                atomic_store(&g_cached_debug_misses, 0);
+                cached = 0;
+            } else {
+                return NULL;
             }
         }
-        // Accept if it covers >= ~5.5% (14/256) OR appears across >= 2 quadrants with >= 6 hits
-        // (e.g. narrow top & bottom tab/dock spacings).
-        if (bestCnt < 14 && !(bestCnt >= 6 && bestQuads >= 2)) return NULL;
+    }
 
-        uint32_t packed = 0x01000000u | ((uint32_t)tr << 16) | ((uint32_t)tg << 8) | (uint32_t)tb;
+    if (cached == 0) {
+        if (!allowDetect) return NULL;
+        int hits = 0, regions = 0;
+        if (!detect_debug_bg_raw(img, &tr, &tg, &tb, &darkTheme, &hits, &regions)) return NULL;
+        uint32_t packed = 0x01000000u | (darkTheme ? 0x02000000u : 0u) |
+                          ((uint32_t)tr << 16) | ((uint32_t)tg << 8) | (uint32_t)tb;
         atomic_store(&g_cached_debug_rgb, packed);
+        atomic_store(&g_cached_debug_misses, 0);
         justDetected = true;
-        shim_log("red-ui: cached launch debug bg rgb(%u,%u,%u) (hits=%d/%d quads=%d) -> #ECEDF0 in %zux%zu CGImage",
-                 tr, tg, tb, bestCnt, PN, bestQuads, w, h);
-    } else {
-        return NULL;
+        shim_log("red-ui: cached launch debug bg rgb(%u,%u,%u) (hits=%d regions=%d theme=%s) in %zux%zu CGImage",
+                 tr, tg, tb, hits, regions, darkTheme ? "dark" : "light", w, h);
     }
 
     CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
@@ -1545,6 +1718,7 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
     uint32_t *px = (uint32_t *)CGBitmapContextGetData(ctx);
     if (!px) { CGContextRelease(ctx); return NULL; }
+    const uint32_t replRgb = darkTheme ? 0x002E2E2Eu : 0x00ECEDF0u;
     const size_t total = w * h;
     bool changed = justDetected;
     for (size_t i = 0; i < total; i++) {
@@ -1553,7 +1727,7 @@ static CGImageRef remap_debug_bg_cgimage(CGImageRef img, bool allowDetect) {
         int g = (int)((v >> 8) & 0xFF);
         int r = (int)((v >> 16) & 0xFF);
         if (abs(r - (int)tr) <= 6 && abs(g - (int)tg) <= 6 && abs(b - (int)tb) <= 6) {
-            px[i] = (v & 0xFF000000u) | 0x00ECEDF0u;
+            px[i] = (v & 0xFF000000u) | replRgb;
             changed = true;
         }
     }
@@ -1589,9 +1763,9 @@ static void shim_layer_setcontents(id self, SEL _cmd, id contents) {
             size_t h = CGImageGetHeight((__bridge CGImageRef)contents);
             bool hasCached = (atomic_load(&g_cached_debug_rgb) != 0);
             CGRect lb = ((CGRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
-            bool largeLayer = (lb.size.width >= 200.0 && lb.size.height >= 150.0) || (w >= 200 && h >= 150);
-            if ((hasCached && w >= 16 && h >= 16) || largeLayer) {
-                CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents, largeLayer);
+            bool detectLayer = (w >= 200 && h >= 16) || (lb.size.width >= 200.0 && lb.size.height >= 16.0);
+            if ((hasCached && w >= 16 && h >= 8) || detectLayer) {
+                CGImageRef fixed = remap_debug_bg_cgimage((__bridge CGImageRef)contents, detectLayer);
                 if (fixed) {
                     ((void (*)(id, SEL, id))g_orig_layer_setcontents)(self, _cmd, (__bridge id)fixed);
                     CGImageRelease(fixed);
@@ -2582,13 +2756,21 @@ const void *shim_CGEventCreateMouseEvent(const void *source, uint32_t mouseType,
 int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) __asm__("_CGEventGetIntegerValueField");
 int64_t shim_CGEventGetIntegerValueField(const void *event, uint32_t field) {
     (void)event;
+    int64_t v = 0;
     if (field == 4 || field == 5) { // kCGMouseEventDeltaX / kCGMouseEventDeltaY
         os_unfair_lock_lock(&g_cursor_lock);
-        int64_t v = (int64_t)llround(field == 4 ? g_rbx_last_step_dx : g_rbx_last_step_dy);
+        v = (int64_t)llround(field == 4 ? g_rbx_last_step_dx : g_rbx_last_step_dy);
         os_unfair_lock_unlock(&g_cursor_lock);
-        return v;
+    } else if (field == 3) { // kCGMouseEventButtonNumber
+        os_unfair_lock_lock(&g_cursor_lock);
+        v = g_rbx_last_button_number;
+        os_unfair_lock_unlock(&g_cursor_lock);
+    } else if (field == 1) { // kCGMouseEventClickState
+        v = 1;
     }
-    return 0;
+    static int logged = 0;
+    if (logged++ < 8) shim_log("CGEventGetIntegerValueField(field=%u) -> %lld", field, (long long)v);
+    return v;
 }
 
 double shim_CGEventGetDoubleValueField(const void *event, uint32_t field) __asm__("_CGEventGetDoubleValueField");
